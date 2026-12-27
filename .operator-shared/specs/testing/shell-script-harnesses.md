@@ -78,10 +78,10 @@ build and execution. The Makefile root for `changed-targets` comes only from `--
 (exported by the launcher), never the inspected `--repo` or the caller's working directory; no persistent devtool
 binary lives in the checkout.
 
-The devtool packages' default tests never spawn real `git` or `make`: `internal/devtool/git` exposes `SetCommand` and the
-changed/release/CLI packages use their own command seams or the git seam with fakes, while filesystem fixtures stay in temp
-trees. Real-repository and real-make cases live in `//go:build integration` files (`*_integration_test.go`) and apply
-`internal/testutil.GitIsolationEnvironment` to the test process before shelling out.
+The devtool packages' default tests never spawn ambient `git`, `gh`, or `make`: `internal/devtool/git` exposes
+`SetCommand` and the changed/release/CLI packages use their own command seams or the git seam with fakes, while
+filesystem fixtures stay in temp trees. Real-repository and real-make cases live in `//go:build integration` files
+(`*_integration_test.go`) and apply `internal/testutil.GitIsolationEnvironment` to the test process before shelling out.
 
 A harness moves to Go — the test-only package `test/scripts`, beside `test/msb/startup`, whose `TestMain` installs
 the fail-fast mocks — when it drives a script and can build its fixtures with go-git. A harness whose fixture
