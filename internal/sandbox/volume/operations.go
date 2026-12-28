@@ -197,8 +197,17 @@ func CmdEdit(
 			return nil
 		},
 		preserveReplacementOnCommitFailure: true,
-		origin:                             originSession,
+		origin:                             originUnknown,
 	}, ui)
+}
+
+// sourceOrigin narrows a copy from another volume than the recorded one, whose
+// mark says nothing about that source.
+func sourceOrigin(origin volumeOrigin, source, recorded string) volumeOrigin {
+	if origin == originCopy && source != recorded {
+		return originUnknown
+	}
+	return origin
 }
 
 // volumeOp is the shared implementation for migrate, reset, and edit operations.
@@ -274,7 +283,14 @@ func volumeOp(
 
 	// The operation replaced the volume a pending recovered-volume marker may
 	// still record, so commitNewHomeVolume clears it.
-	if err := commitNewHomeVolume(k, st.HomeVolume, newVolumeName, info.Digest, true, cbs.origin); err != nil {
+	if err := commitNewHomeVolume(
+		k,
+		st.HomeVolume,
+		newVolumeName,
+		info.Digest,
+		true,
+		sourceOrigin(cbs.origin, oldVolume, st.HomeVolume),
+	); err != nil {
 		return handleCommitFailure(
 			ctx, client, vm, newVolumeName, err, cbs.preserveReplacementOnCommitFailure, ui,
 		)

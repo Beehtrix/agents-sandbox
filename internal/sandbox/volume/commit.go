@@ -15,8 +15,9 @@ const (
 	originImage volumeOrigin = iota
 	// originCopy is the previous volume's files, so whatever that one held.
 	originCopy
-	// originSession is what an operator moved over in a session.
-	originSession
+	// originUnknown is content the launcher cannot vouch for: what an operator
+	// moved over in a session, or a copy of another than the recorded volume.
+	originUnknown
 )
 
 // commitNewHomeVolume records newVolume and digest as the project's home volume,

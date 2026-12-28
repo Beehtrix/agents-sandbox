@@ -14,8 +14,11 @@ import (
 	"github.com/inoio/agents-sandbox/internal/git"
 	"github.com/inoio/agents-sandbox/internal/sandbox/docker"
 	"github.com/inoio/agents-sandbox/internal/sandbox/image"
+	"github.com/inoio/agents-sandbox/internal/sandbox/msb"
+	"github.com/inoio/agents-sandbox/internal/sandbox/msb/msbtest"
 	"github.com/inoio/agents-sandbox/internal/sandbox/options"
 	"github.com/inoio/agents-sandbox/internal/sandbox/state"
+	"github.com/inoio/agents-sandbox/internal/sandbox/vm"
 	"github.com/inoio/agents-sandbox/internal/termio/termiotest"
 )
 
@@ -70,14 +73,14 @@ func TestPrepareSandboxStopsWhenTheHomeVolumeQuestionFails(t *testing.T) {
 	require.ErrorContains(t, err, "eof")
 }
 
-func TestSettleHostCopyReportsAMarkItCannotClear(t *testing.T) {
+func TestEnsureVMStopsAtAHostCopyMarkItCannotClear(t *testing.T) {
 	configpathstest.WithMockConfigPaths(t)
 	key := state.Key{Slug: "corrupt", Agent: "opencode2"}
 	require.NoError(t, os.MkdirAll(state.KeyDir(key), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(state.KeyDir(key), "state.yaml"), []byte("{ corrupt: ["), 0o600))
-	ui := termiotest.NewTestMock(t)
 
-	err := settleHostCopy(context.Background(), nil, key, image.ImageInfo{}, &preparedHome{}, true, &ui)
+	_, _, _, err := ensureVMStageWithKeepAlive(context.Background(), sessionIdentity{key: key}, image.ImageInfo{},
+		preparedHome{}, &reconfigPlan{}, false, options.RunOptions{}, nil)
 
 	require.ErrorContains(t, err, "host copy")
 }
@@ -93,7 +96,7 @@ func TestSettleHostCopyHandsOverTheNewHomeState(t *testing.T) {
 	home := &preparedHome{homeVolume: "home-vol"}
 
 	err := settleHostCopy(context.Background(), docker.Get(), key, image.ImageInfo{Digest: "sha256:abc123"},
-		home, false, &ui)
+		home, &ui)
 
 	require.NoError(t, err)
 	assert.NotEqual(t, "home-vol", home.homeVolume)
@@ -128,8 +131,87 @@ func TestSettleHostCopyKeepsTheHomeItDidNotReplace(t *testing.T) {
 	ui.HasTerminalResult, ui.IsInteractiveResult = true, true
 	home := &preparedHome{homeVolume: "planned-vol"}
 
-	err := settleHostCopy(context.Background(), nil, key, image.ImageInfo{}, home, false, &ui)
+	err := settleHostCopy(context.Background(), nil, key, image.ImageInfo{}, home, &ui)
 
 	require.NoError(t, err)
 	assert.Equal(t, "planned-vol", home.homeVolume)
+}
+
+// prepareOverStoppedVM prepares a project whose stopped VM still exists, with
+// every question confirmed.
+func prepareOverStoppedVM(
+	t *testing.T, recordedDigest string, breakVM func(*msbtest.MockSandboxHandle), opts options.RunOptions,
+) (*msbtest.MockSandboxHandle, state.Key, *Session) {
+	t.Helper()
+	configpathstest.WithMockConfigPaths(t)
+	installPrepareSandboxDockerMock(t)
+	key := state.Key{Slug: git.MustCheckoutSlug(), Agent: "opencode2"}
+	mock, connectSb := newExistingProjectVMMock(t, key, msb.SandboxStatusStopped)
+	mock.CreatedSandbox = connectSb
+	handle, err := mock.GetSandbox(context.Background(), vm.ProjectVMName(key))
+	require.NoError(t, err)
+	stopped, ok := handle.(*msbtest.MockSandboxHandle)
+	require.True(t, ok)
+	breakVM(stopped)
+	msbtest.WithMsbMock(t, mock)
+	require.NoError(t, seedHomeState(key, state.HomeState{
+		HomeVolume: "home-vol", ImageDigest: recordedDigest,
+		AgentVersion: "1.0.0", AgentSource: state.AgentSourceTool,
+	}))
+	ui := termiotest.NewTestMock(t)
+	ui.HasTerminalResult, ui.IsInteractiveResult, ui.ConfirmResult = true, true, true
+	opts.Agent = "opencode2"
+	sess, err := PrepareSandbox(context.Background(), sandboxRunOptions(t, opts), false, &ui)
+	require.NoError(t, err)
+	t.Cleanup(sess.Cleanup)
+	return stopped, key, sess
+}
+
+func TestPrepareSandboxLeavesAResetHomeUnsettledWhenItCopiesIntoIt(t *testing.T) {
+	provision := true
+	_, key, sess := prepareOverStoppedVM(t, "sha256:old",
+		func(h *msbtest.MockSandboxHandle) { h.ConfigErr = errors.New("unreadable config") },
+		options.RunOptions{ProvisionHostConfig: &provision, HomeVolumeOnImageChange: "reset"})
+
+	recorded, err := state.ReadState(key)
+	require.NoError(t, err)
+	require.NotEqual(t, "home-vol", sess.HomeVolume, "the image change did not reset the home")
+	assert.Empty(t, recorded.HostCopySettledVolume)
+}
+
+func TestPrepareSandboxRecreatesAVMWhoseReplacedHomeCannotBeRead(t *testing.T) {
+	provision := false
+	stopped, _, sess := prepareOverStoppedVM(t, "sha256:abc123",
+		func(h *msbtest.MockSandboxHandle) { h.MountsErr = errors.New("unreadable mounts") },
+		options.RunOptions{ProvisionHostConfig: &provision})
+
+	assert.True(t, stopped.DidDestroy(), "the VM with the old home was kept")
+	assert.NotEqual(t, "home-vol", sess.HomeVolume)
+}
+
+func TestMarkHostCopy(t *testing.T) {
+	off := false
+	cases := map[string]struct {
+		skipVM bool
+		opts   options.RunOptions
+		want   string
+	}{
+		"a run that copies marks the volume":  {false, options.RunOptions{}, ""},
+		"a run without a VM leaves the mark":  {true, options.RunOptions{}, "home-vol"},
+		"a run that copies nothing leaves it": {false, options.RunOptions{ProvisionHostConfig: &off}, "home-vol"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			configpathstest.WithMockConfigPaths(t)
+			key := state.Key{Slug: "marked", Agent: "opencode2"}
+			require.NoError(t, seedHomeState(key,
+				state.HomeState{HomeVolume: "home-vol", HostCopySettledVolume: "home-vol"}))
+
+			require.NoError(t, markHostCopy(key, tc.skipVM, tc.opts))
+
+			recorded, err := state.ReadState(key)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, recorded.HostCopySettledVolume)
+		})
+	}
 }

@@ -23,7 +23,8 @@ type HostCopyUI interface {
 // OfferHomeWithoutHostCopy is for a run with provision-host-config off. On a
 // home volume that may hold an earlier host copy it offers a new one, as volume
 // reset does, and reports whether it replaced the volume. The old volume is
-// removed only on a second confirmation. Without an operator (which includes
+// removed only on a second confirmation, and only if no project records it
+// afterwards. Without an operator (which includes
 // --yes), while the VM is not safely inactive, and with an unreviewed learning
 // session, it only warns. A declined volume is not asked about again.
 func OfferHomeWithoutHostCopy(
@@ -72,10 +73,30 @@ func OfferHomeWithoutHostCopy(
 	if err != nil {
 		return false, err
 	}
-	if err = CmdReset(ctx, dclient, k, "", info, removeOld, false, ui); err != nil {
+	if err = CmdReset(ctx, dclient, k, "", info, false, false, ui); err != nil {
 		return false, err
 	}
+	if removeOld {
+		removeUnownedVolume(ctx, old, ui)
+	}
 	return true, nil
+}
+
+// removeUnownedVolume removes the named volume unless a project still records
+// it. A failure only warns: the run already has its new home volume.
+func removeUnownedVolume(ctx context.Context, name string, ui HostCopyUI) {
+	ownership, err := LoadVolumeOwnership()
+	if err == nil {
+		err = refuseOwnedVolumes([]string{name}, ownership)
+	}
+	if err == nil {
+		err = msb.Get().RemoveVolume(ctx, name)
+	}
+	if err != nil {
+		ui.Warnf("keeping the old volume %q: %v", name, err)
+		return
+	}
+	ui.Infof("removed old volume %q", name)
 }
 
 // canReplaceHome reports whether an operator can be asked and no VM may be

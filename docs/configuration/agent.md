@@ -324,7 +324,8 @@ volume a run with provisioning on used, and every volume created by an earlier a
   keep from the host first, or afterwards with `agents-sandbox run --setup`
   ([experimental]({% link learn-your-setup.md %})).
 - The second question removes the old volume, with its sessions, logins, and changes made in the sandbox. If you answer
-  no, the old volume stays until you remove it or `volume prune` reclaims it.
+  no, the old volume stays until you remove it or `volume prune` reclaims it. It also stays if another project records
+  it.
 - If you decline the first question, the launcher does not ask about that volume again.
   `agents-sandbox volume reset --rm` replaces it later.
 

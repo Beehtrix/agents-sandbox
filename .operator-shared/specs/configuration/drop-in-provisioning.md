@@ -1,6 +1,6 @@
 ---
 description: 'Contract for the host→VM drop-in copy''s file scope - which provision-rule selections are launcher-managed single config-format files and which are user content (the instruction files and the skills/commands/agents/prompts/extensions/themes/workflows trees, and a broad "**" glob''s nested files) - used by the first-run host probe and seed, and what switching the copy off does with an existing home volume.'
-read_if: 'Changing `agent.ProvisionRule`/`ProvisionRules`, `agent.IsContentTreePattern`/`IsBroadGlobPattern`/`ProvisionRulesWithoutContentTrees`/`SelectManagedProvisionFile`/`EvalManagedProvisionRules`, `ConfigFiles.Remove`/`volume.OfferHomeWithoutHostCopy`/`HostCopySettledVolume`/`ConfigFiles.Retired`/`agent.ProvisionRetirer`/`Provision`/`removeStalePaths`, or `firstrun.HostFiles`/`SeedFromHost`; or diagnosing the new-home-volume question at a start with `provision-host-config` off, or a config-named file inside a skill tree seeding over the agent''s real config.'
+read_if: 'Changing `agent.ProvisionRule`/`ProvisionRules`, `agent.IsContentTreePattern`/`IsBroadGlobPattern`/`ProvisionRulesWithoutContentTrees`/`SelectManagedProvisionFile`, `ConfigFiles.Remove`/`volume.OfferHomeWithoutHostCopy`/`HostCopySettledVolume`/`ConfigFiles.Retired`/`agent.ProvisionRetirer`/`Provision`/`removeStalePaths`, or `firstrun.HostFiles`/`SeedFromHost`; or diagnosing the new-home-volume question at a start with `provision-host-config` off, or a config-named file inside a skill tree seeding over the agent''s real config.'
 ---
 
 # Drop-in provisioning file scope
@@ -26,8 +26,7 @@ A rule may also select everything with a broad recursive glob. opencode2 declare
 `.config/opencode` rule is `"**"` (with negations), which selects every nested file, so a
 launcher-managed config file cannot be told from the user-authored trees by shape.
 `agent.SelectManagedProvisionFile` therefore narrows a broad-glob rule to the rule dir's top level,
-where the launcher's config and credential files live, and `agent.EvalManagedProvisionRules` is the
-walk that applies it. A file the glob also selects deeper than the top level — a skill's `config.json`,
+where the launcher's config and credential files live. A file the glob also selects deeper than the top level — a skill's `config.json`,
 a theme, a plugin — is never a managed file.
 
 ## Switching the copy off
@@ -40,14 +39,16 @@ under `--dry-run-vm`):
 
 - `HomeState.HostCopySettledVolume` names the home volume that is not asked about. It is set when a volume is created
   from the image alone (fresh home, `volume reset`, the image-change reset), carried by a copy of a settled volume
-  (`volume migrate`, the image-change migrate), and set when the user declines. Every other volume, including one from
-  before this field, a recovered one, and a `volume edit` result, may hold host credentials. The field names a volume,
-  so any replacement it does not know about reads as unsettled.
-- A run with the switch on clears it before provisioning writes (`volume.ForgetHostCopyAnswer`), and fails when it
-  cannot.
-- The first confirmation replaces the volume through `volume.CmdReset`; the next VM plan then recreates a stopped VM
-  for the changed home volume. A second confirmation, naming the sessions, logins and in-sandbox changes, removes the
-  old volume. Both default to no, and type-ahead is discarded before each.
+  (`volume migrate` of the recorded volume, the image-change migrate), and set when the user declines. Every other
+  volume, including one from before this field, a recovered one, a `volume edit` result, and a migration from a named
+  other volume, may hold host credentials. The field names a volume, so any replacement it does not know about reads as
+  unsettled.
+- A run with the switch on clears it at the start of `ensure-vm`, after any image-change home action and before
+  provisioning writes (`volume.ForgetHostCopyAnswer`), and fails when it cannot.
+- The first confirmation replaces the volume through `volume.CmdReset`, and the run recreates an existing VM whatever
+  its mounts show. A second confirmation, naming the sessions, logins and in-sandbox changes, removes the volume it
+  named, unless a project still records it (the ownership check of `volume remove`). Both default to no, and type-ahead
+  is discarded before each.
 - The launcher only warns, and changes and records nothing, without an operator (`IsInteractive`, so `--yes` answers
   neither question), while a VM of the project is not safely inactive or its state cannot be read, and while the state
   holds a learning session, which a reset would discard.

@@ -171,6 +171,7 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 
 		require.NoError(t, run.err)
 		assert.Equal(t, []string{hostCopyOldVolume}, run.removed)
+		assert.Contains(t, strings.Join(run.ui.InfoCalls, "\n"), "removed old volume")
 		require.Len(t, run.ui.ConfirmCalls, 2)
 		for _, lost := range []string{hostCopyOldVolume, "sessions", "logins", "changes made in the sandbox"} {
 			assert.Contains(t, run.ui.ConfirmCalls[1], lost)
@@ -245,6 +246,53 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 		require.ErrorContains(t, run.err, "eof")
 		assert.Equal(t, seededHome(), homeState(t))
 	})
+}
+
+func TestOfferHomeWithoutHostCopyRemovesOnlyWhatItNamed(t *testing.T) {
+	t.Run("a volume another terminal switched to before the answer stays", func(t *testing.T) {
+		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+			run.ui.ConfirmFn = func(prompt string) bool {
+				if strings.HasPrefix(prompt, "Also remove") {
+					other := seededHome()
+					other.HomeVolume = "volume-of-another-terminal"
+					require.NoError(t, seedHomeState(hostCopyKey, other))
+				}
+				return true
+			}
+		})
+
+		require.NoError(t, run.err)
+		assert.Equal(t, []string{hostCopyOldVolume}, run.removed)
+	})
+
+	t.Run("a volume another checkout records stays", func(t *testing.T) {
+		otherKey := state.Key{Slug: "other-checkout", Agent: "opencode"}
+		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+			require.NoError(t, seedHomeState(otherKey, seededHome()))
+			answers(true, true)(run)
+		})
+
+		require.NoError(t, run.err)
+		assert.True(t, run.replaced)
+		assert.Empty(t, run.removed)
+		warnings := strings.Join(run.ui.WarnCalls, "\n")
+		assert.Contains(t, warnings, "keeping the old volume")
+		assert.Contains(t, warnings, "other-checkout")
+		assert.NotContains(t, strings.Join(run.ui.InfoCalls, "\n"), "removed old volume")
+	})
+}
+
+func TestOfferHomeWithoutHostCopyReportsAVolumeItCannotRemove(t *testing.T) {
+	run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+		run.mock.RemoveVolumeFn = func(context.Context, string) error { return errors.New("volume busy") }
+		answers(true, true)(run)
+	})
+
+	require.NoError(t, run.err)
+	assert.True(t, run.replaced)
+	warnings := strings.Join(run.ui.WarnCalls, "\n")
+	assert.Contains(t, warnings, "keeping the old volume")
+	assert.Contains(t, warnings, "volume busy")
 }
 
 func corruptHostCopyState(t *testing.T) {

@@ -350,6 +350,10 @@ func ensureVMStageWithKeepAlive(
 	opts options.RunOptions,
 	ui opsUI,
 ) (msb.Sandbox, vm.VMBoot, func() error, error) {
+	if err := markHostCopy(session.key, skipVM, opts); err != nil {
+		// gomutants:disable-next-line RETURN_ZERO reason="VMBootConnected is the vm.VMBoot zero value"
+		return nil, vm.VMBootConnected, nil, err
+	}
 	sb, boot, err := ensureVMStage(ctx, session, imageInfo, home, plan, skipVM, opts, ui)
 	if err != nil {
 		// gomutants:disable-next-line RETURN_ZERO reason="ensureVMStage returns a nil sandbox and the zero-value vm.VMBootConnected on every error (EnsureProjectVM returns both on error), so RETURN_ZERO of either is the identical value"
@@ -690,23 +694,22 @@ func ensureImageStage(
 		return nil
 	}
 	persistOfferedVersion(session.key, decision.OfferedVersion, ui)
-	return settleHostCopy(ctx, dclient, session.key, decision.RunInfo, home, opts.ProvisionsHostConfig(), ui)
+	if opts.ProvisionsHostConfig() {
+		return nil
+	}
+	return settleHostCopy(ctx, dclient, session.key, decision.RunInfo, home, ui)
 }
 
-// settleHostCopy marks the home volume before a run copies host config into it,
-// and otherwise offers to replace one that may still hold such a copy.
+// settleHostCopy, for a run that copies no host config, offers to replace a home
+// volume that may still hold an earlier copy.
 func settleHostCopy(
 	ctx context.Context,
 	dclient docker.Client,
 	k state.Key,
 	imageInfo image.ImageInfo,
 	home *preparedHome,
-	provisionsHostConfig bool,
 	ui homeUI,
 ) error {
-	if provisionsHostConfig {
-		return volume.ForgetHostCopyAnswer(k)
-	}
 	replaced, err := volume.OfferHomeWithoutHostCopy(ctx, dclient, k, imageInfo, ui)
 	if !replaced {
 		return err
@@ -717,7 +720,18 @@ func settleHostCopy(
 	}
 	home.homeVolume = replacement.HomeVolume
 	home.homeState = *replacement
+	home.replaced = true
 	return nil
+}
+
+// markHostCopy records that the home volume may hold a host copy, for a run that
+// copies host config. It runs after any home action, which would otherwise hand
+// the run a volume recorded as never having had one.
+func markHostCopy(k state.Key, skipVM bool, opts options.RunOptions) error {
+	if skipVM || !opts.ProvisionsHostConfig() {
+		return nil
+	}
+	return volume.ForgetHostCopyAnswer(k)
 }
 
 // materializeImageDecision is the ensure-image stage: it materializes the
@@ -858,6 +872,8 @@ type preparedHome struct {
 	// home, committed after ensure-image settles the final run image instead of
 	// resolving the home volume a second time.
 	pendingHomePlan volume.HomeVolumePlan
+	// replaced is true when this run swapped the home volume to drop a host copy.
+	replaced bool
 }
 
 // ensureHomeForRun runs the ensure-home stage. It plans the home volume once:
@@ -908,6 +924,7 @@ func ensureHomeForRun(
 			freshState:        freshState,
 			pendingHomeCreate: true,
 			pendingHomePlan:   plan,
+			replaced:          false,
 		}, nil
 	}
 	volumes := volume.NewManager(dclient)
@@ -929,6 +946,7 @@ func ensureHomeForRun(
 		freshState:        freshState,
 		pendingHomeCreate: false,
 		pendingHomePlan:   volume.HomeVolumePlan{},
+		replaced:          false,
 	}, nil
 }
 
@@ -1004,6 +1022,7 @@ func ensureHomeStage(
 		freshState:        freshState,
 		pendingHomeCreate: false,
 		pendingHomePlan:   volume.HomeVolumePlan{},
+		replaced:          false,
 	}, nil
 }
 
@@ -1484,6 +1503,9 @@ func planReconfigForRun(
 		// gomutants:disable-next-line RETURN_ZERO reason="every caller discards the options when the error is non-nil, so zeroing opts is unobservable"
 		return reconfigPlan{}, opts, err
 	}
+	// A VM from before the replacement mounts the old home, which its mounts may
+	// not show.
+	plan.decision.Recreate = plan.decision.Recreate || home.replaced
 	opts.Recreate = plan.decision.Recreate
 	serveHostPort, err := resolveServeHostPort(opts, plan.decision.ServeHostPort)
 	if err != nil {

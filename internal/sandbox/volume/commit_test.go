@@ -25,7 +25,7 @@ func TestCommitNewHomeVolumePreservesUnrelatedFields(t *testing.T) {
 			"new-vol",
 			"sha256:new",
 			clearRecoveredMarker,
-			originSession,
+			originUnknown,
 		); err != nil {
 			t.Fatalf("commitNewHomeVolume: %v", err)
 		}
@@ -48,7 +48,7 @@ func TestCommitNewHomeVolumeAbortsWhenHomeVolumeChanged(t *testing.T) {
 	prior := priorHomeStateWithFingerprints("other-vol")
 	seedHomeState(key, prior)
 
-	err := commitNewHomeVolume(key, "old-vol", "new-vol", "sha256:new", true, originSession)
+	err := commitNewHomeVolume(key, "old-vol", "new-vol", "sha256:new", true, originUnknown)
 	if err == nil || !strings.Contains(err.Error(), "home volume changed concurrently") {
 		t.Fatalf("err = %v, want concurrent-change error", err)
 	}
@@ -88,7 +88,7 @@ func TestCommitNewHomeVolumeKeepsOnlyAReviewOfTheNewVolume(t *testing.T) {
 			HomeVolume: "old", Learn: &state.LearnSession{HomeVolume: reviewHome},
 		}))
 
-		require.NoError(t, commitNewHomeVolume(key, "old", "new", "sha256:new", false, originSession))
+		require.NoError(t, commitNewHomeVolume(key, "old", "new", "sha256:new", false, originUnknown))
 
 		persisted, err := state.ReadState(key)
 		require.NoError(t, err)
@@ -106,7 +106,7 @@ func TestCommitNewHomeVolumeCarriesTheHostCopyAnswerByOrigin(t *testing.T) {
 		{"an image volume never had a copy", originImage, "", "new"},
 		{"a copy of a settled volume stays settled", originCopy, "old", "new"},
 		{"a copy of an unsettled volume stays unsettled", originCopy, "", ""},
-		{"an interactive transfer is not settled", originSession, "old", "old"},
+		{"an interactive transfer is not settled", originUnknown, "old", "old"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			configpathstest.WithMockConfigPaths(t)
