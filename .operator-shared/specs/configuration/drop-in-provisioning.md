@@ -1,14 +1,13 @@
 ---
-description: 'Contract for the host→VM drop-in copy''s file scope - which provision-rule selections are launcher-managed single config-format files and which are user content (the instruction files and the skills/commands/agents/prompts/extensions/themes/workflows trees, and a broad "**" glob''s nested files) - shared by the disabled drop-in''s stale-removal set and the first-run host probe and seed.'
-read_if: 'Changing `agent.ProvisionRule`/`ProvisionRules`, `agent.IsContentTreePattern`/`IsBroadGlobPattern`/`ProvisionRulesWithoutContentTrees`/`SelectManagedProvisionFile`/`EvalManagedProvisionRules`, `reprovision.provisionDestinations`/`ConfigFiles.Remove`/`ConfigFiles.Retired`/`agent.ProvisionRetirer`/`Provision`/`removeStalePaths`, or `firstrun.HostFiles`/`SeedFromHost`; or diagnosing an in-VM instruction, skill, theme, or plugin file deleted when `provision-host-config` is off, or a config-named file inside a skill tree seeding over the agent''s real config.'
+description: 'Contract for the host→VM drop-in copy''s file scope - which provision-rule selections are launcher-managed single config-format files and which are user content (the instruction files and the skills/commands/agents/prompts/extensions/themes/workflows trees, and a broad "**" glob''s nested files) - used by the first-run host probe and seed, and what switching the copy off does with an existing home volume.'
+read_if: 'Changing `agent.ProvisionRule`/`ProvisionRules`, `agent.IsContentTreePattern`/`IsBroadGlobPattern`/`ProvisionRulesWithoutContentTrees`/`SelectManagedProvisionFile`/`EvalManagedProvisionRules`, `ConfigFiles.Remove`/`volume.OfferHomeWithoutHostCopy`/`HostCopySettledVolume`/`ConfigFiles.Retired`/`agent.ProvisionRetirer`/`Provision`/`removeStalePaths`, or `firstrun.HostFiles`/`SeedFromHost`; or diagnosing the new-home-volume question at a start with `provision-host-config` off, or a config-named file inside a skill tree seeding over the agent''s real config.'
 ---
 
 # Drop-in provisioning file scope
 
 The opt-in drop-in copy (`provision-host-config: true`) walks each agent's `agent.ProvisionRule`s and
-copies the selected host files into the VM. Two mechanisms reuse those same rules for a narrower
-purpose and must not treat user content as launcher-managed config: the stale-removal set built when
-provisioning is off, and the first-run host probe and seed.
+copies the selected host files into the VM. The first-run host probe and seed reuse those same rules for a
+narrower purpose and must not treat user content as launcher-managed config.
 
 ## Launcher-managed files vs user content
 
@@ -31,28 +30,31 @@ where the launcher's config and credential files live, and `agent.EvalManagedPro
 walk that applies it. A file the glob also selects deeper than the top level — a skill's `config.json`,
 a theme, a plugin — is never a managed file.
 
-## Stale removal when provisioning is off
+## Switching the copy off
 
-With `provision-host-config` off, `reprovision.LoadConfigFilesForHost` appends the drop-in
-destinations to `ConfigFiles.Remove` so a previously copied host file cannot linger, and
-`Provision`/`Materialize` delete them. Only the launcher-managed files are removed: the config-file
-family, plus single files with a config-format extension. A content tree or an instruction file is
-left alone, because the agent may also have written it inside the sandbox (an in-VM `/memory`
-`CLAUDE.md`, an in-sandbox skill); deleting it would discard content the launcher never wrote, and
-the same holds for a config-shaped file a broad glob selects inside `themes/`, `skills/`, or
-`plugins/`. This matches the user-facing scope in `docs/configuration/agent.md`: only previously
-drop-in-copied config and credential files are removed. `Provision` reports each removal through the
-UI, so a path that disappears has a visible cause.
+With `provision-host-config` off, nothing is taken back out of an existing home volume: the launcher keeps no record of
+copied files and removes none. Only the main config's reconciliation (`main-config-ownership.md`) still applies to what
+the copy wrote there, and `ConfigFiles.Remove` holds only the siblings of the main config. Instead, `run` and `shell`
+offer a home volume that never had the copy (`volume.OfferHomeWithoutHostCopy`, at the end of `ensure-image`, never
+under `--dry-run-vm`):
 
-`Materialize`'s target may reach the host home the drop-in copies from (`config provision --target "$HOME"`, or
-through symlinks). It never deletes a file that is, after following symlinks, the host home's file at the same
-home-relative path, neither as a stale sibling nor by retracting the main config; only the launcher's own recorded
-base is exempt. Such a target is not refused, because seeding the machine's own home is a documented use.
+- `HomeState.HostCopySettledVolume` names the home volume that is not asked about. It is set when a volume is created
+  from the image alone (fresh home, `volume reset`, the image-change reset), carried by a copy of a settled volume
+  (`volume migrate`, the image-change migrate), and set when the user declines. Every other volume, including one from
+  before this field, a recovered one, and a `volume edit` result, may hold host credentials. The field names a volume,
+  so any replacement it does not know about reads as unsettled.
+- A run with the switch on clears it before provisioning writes (`volume.ForgetHostCopyAnswer`), and fails when it
+  cannot.
+- The first confirmation replaces the volume through `volume.CmdReset`; the next VM plan then recreates a stopped VM
+  for the changed home volume. A second confirmation, naming the sessions, logins and in-sandbox changes, removes the
+  old volume. Both default to no, and type-ahead is discarded before each.
+- The launcher only warns, and changes and records nothing, without an operator (`IsInteractive`, so `--yes` answers
+  neither question), while a VM of the project is not safely inactive or its state cannot be read, and while the state
+  holds a learning session, which a reset would discard.
 
 ## Retired drop-in copies
 
-Narrowing a rule leaves an earlier copy in existing home volumes, and the stale-removal set cannot
-reach it, because it is built from the current rules. An agent names such files through
+Narrowing a rule leaves an earlier copy in existing home volumes. An agent names such files through
 `agent.ProvisionRetirer` (opencode2's host-service `service.json`), and `LoadConfigFilesForHost` lists
 them in `ConfigFiles.Retired` on every run, with provisioning on or off. `Provision` deletes them from
 the VM; `Materialize` (`config provision --target`) does not, because its target is a machine where the

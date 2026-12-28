@@ -6,6 +6,19 @@ import (
 	"github.com/inoio/agents-sandbox/internal/sandbox/state"
 )
 
+// volumeOrigin says where a new home volume's content comes from, which decides
+// whether it may hold a host copy.
+type volumeOrigin int
+
+const (
+	// originImage is the image's home alone, so no host copy.
+	originImage volumeOrigin = iota
+	// originCopy is the previous volume's files, so whatever that one held.
+	originCopy
+	// originSession is what an operator moved over in a session.
+	originSession
+)
+
 // commitNewHomeVolume records newVolume and digest as the project's home volume,
 // retiring learning records for other volumes and keeping the fingerprints and
 // upgrade state that a volume operation does not affect: dropping them would
@@ -20,7 +33,9 @@ import (
 // clearRecoveredMarker drops a pending legacy recovery marker when the
 // operation replaced the volume that marker recorded; leaving it set would make
 // the next home resolution recover the old volume and undo the operation.
-func commitNewHomeVolume(k state.Key, expectedVolume, newVolume, digest string, clearRecoveredMarker bool) error {
+func commitNewHomeVolume(
+	k state.Key, expectedVolume, newVolume, digest string, clearRecoveredMarker bool, origin volumeOrigin,
+) error {
 	return state.WithHomeState(k, func(cur *state.HomeState, _ bool) (bool, error) {
 		if cur.HomeVolume != expectedVolume {
 			return false, fmt.Errorf(
@@ -28,6 +43,9 @@ func commitNewHomeVolume(k state.Key, expectedVolume, newVolume, digest string, 
 				expectedVolume,
 				cur.HomeVolume,
 			)
+		}
+		if origin == originImage || origin == originCopy && cur.HostCopySettledVolume == expectedVolume {
+			cur.HostCopySettledVolume = newVolume
 		}
 		cur.HomeVolume = newVolume
 		cur.ImageDigest = digest

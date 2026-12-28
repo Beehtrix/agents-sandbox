@@ -1,0 +1,329 @@
+package volume
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/inoio/agents-sandbox/internal/sandbox/docker"
+	"github.com/inoio/agents-sandbox/internal/sandbox/image"
+	"github.com/inoio/agents-sandbox/internal/sandbox/msb"
+	"github.com/inoio/agents-sandbox/internal/sandbox/msb/msbtest"
+	"github.com/inoio/agents-sandbox/internal/sandbox/state"
+	"github.com/inoio/agents-sandbox/internal/termio/termiotest"
+)
+
+var hostCopyKey = state.Key{Slug: "testproj-aBc1234D", Agent: "opencode"}
+
+const hostCopyOldVolume = "agents-sandbox-home-testproj-aBc1234D-old"
+
+type hostCopyRun struct {
+	mock     *msbtest.MockMsbClient
+	ui       *termiotest.Mock
+	removed  []string
+	replaced bool
+	err      error
+}
+
+func offerHostCopy(t *testing.T, seed state.HomeState, configure func(*hostCopyRun)) *hostCopyRun {
+	t.Helper()
+	mock, ui := setupVolumeOpsFixtures(t)
+	run := &hostCopyRun{mock: mock, ui: ui}
+	mock.RemoveVolumeFn = func(_ context.Context, name string) error {
+		run.removed = append(run.removed, name)
+		return nil
+	}
+	ui.IsInteractiveResult = true
+	require.NoError(t, seedHomeState(hostCopyKey, seed))
+	if configure != nil {
+		configure(run)
+	}
+	run.replaced, run.err = OfferHomeWithoutHostCopy(context.Background(), docker.Get(), hostCopyKey,
+		image.ImageInfo{DockerTag: "img-tag", Ref: "img-tag", Digest: "sha256:new"}, ui)
+	return run
+}
+
+func answers(confirmations ...bool) func(*hostCopyRun) {
+	return func(run *hostCopyRun) {
+		run.ui.ConfirmFn = func(string) bool {
+			answer := confirmations[0]
+			confirmations = confirmations[1:]
+			return answer
+		}
+	}
+}
+
+func seededHome() state.HomeState {
+	return state.HomeState{HomeVolume: hostCopyOldVolume, ImageDigest: "sha256:old"}
+}
+
+func homeState(t *testing.T) state.HomeState {
+	t.Helper()
+	st, err := state.ReadState(hostCopyKey)
+	require.NoError(t, err)
+	return *st
+}
+
+func TestOfferHomeWithoutHostCopy(t *testing.T) {
+	t.Run("a volume that never had the copy is not asked about", func(t *testing.T) {
+		seed := seededHome()
+		seed.HostCopySettledVolume = hostCopyOldVolume
+
+		run := offerHostCopy(t, seed, nil)
+
+		require.NoError(t, run.err)
+		assert.False(t, run.replaced)
+		assert.Empty(t, run.ui.ConfirmCalls)
+		assert.Empty(t, run.ui.WarnCalls)
+	})
+
+	t.Run("a mark naming another volume does not count", func(t *testing.T) {
+		seed := seededHome()
+		seed.HostCopySettledVolume = "some-earlier-volume"
+
+		run := offerHostCopy(t, seed, answers(false))
+
+		require.NoError(t, run.err)
+		assert.Len(t, run.ui.ConfirmCalls, 1)
+	})
+
+	t.Run("a project without a home volume is not asked about", func(t *testing.T) {
+		run := offerHostCopy(t, state.HomeState{HostCopySettledVolume: "gone"}, nil)
+
+		require.NoError(t, run.err)
+		assert.Empty(t, run.ui.ConfirmCalls)
+	})
+
+	t.Run("a project without state is not asked about", func(t *testing.T) {
+		_, ui := setupVolumeOpsFixtures(t)
+
+		replaced, err := OfferHomeWithoutHostCopy(context.Background(), docker.Get(), hostCopyKey,
+			image.ImageInfo{}, ui)
+
+		require.NoError(t, err)
+		assert.False(t, replaced)
+	})
+
+	t.Run("an unreadable state is reported", func(t *testing.T) {
+		_, ui := setupVolumeOpsFixtures(t)
+		corruptHostCopyState(t)
+
+		replaced, err := OfferHomeWithoutHostCopy(
+			context.Background(),
+			docker.Get(),
+			hostCopyKey,
+			image.ImageInfo{},
+			ui,
+		)
+
+		assert.False(t, replaced)
+		require.ErrorContains(t, err, "read state")
+		require.ErrorIs(t, err, state.ErrStateUnparsable)
+	})
+
+	t.Run("a new volume that cannot be created is reported", func(t *testing.T) {
+		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+			run.mock.CreateVolumeFn = func(context.Context, string, msb.VolumeSpec) (msb.VolumeHandle, error) {
+				return nil, errors.New("disk full")
+			}
+		})
+
+		require.ErrorContains(t, run.err, "disk full")
+		assert.False(t, run.replaced)
+		assert.Equal(t, seededHome(), homeState(t))
+	})
+
+	t.Run("declining keeps the volume and is not asked again", func(t *testing.T) {
+		run := offerHostCopy(t, seededHome(), answers(false))
+
+		require.NoError(t, run.err)
+		assert.False(t, run.replaced)
+		assert.Contains(t, strings.Join(run.ui.WarnCalls, "\n"), "credentials")
+		assert.Empty(t, run.removed)
+		assert.Contains(t, strings.Join(run.ui.InfoCalls, "\n"), "Keeping home volume")
+		got := homeState(t)
+		assert.Equal(t, hostCopyOldVolume, got.HomeVolume)
+		assert.Equal(t, hostCopyOldVolume, got.HostCopySettledVolume)
+	})
+
+	t.Run("confirming once starts a new volume and keeps the old one", func(t *testing.T) {
+		run := offerHostCopy(t, seededHome(), answers(true, false))
+
+		require.NoError(t, run.err)
+		assert.True(t, run.replaced)
+		assert.Empty(t, run.removed)
+		assert.Contains(t, strings.Join(run.ui.InfoCalls, "\n"), "without the copied settings")
+		got := homeState(t)
+		assert.NotEqual(t, hostCopyOldVolume, got.HomeVolume)
+		assert.Equal(t, got.HomeVolume, got.HostCopySettledVolume)
+		assert.Equal(t, "sha256:new", got.ImageDigest)
+		assert.Equal(t, 2, run.ui.DiscardTypeAheadCalls)
+	})
+
+	t.Run("the second confirmation names what goes and removes the old volume", func(t *testing.T) {
+		run := offerHostCopy(t, seededHome(), answers(true, true))
+
+		require.NoError(t, run.err)
+		assert.Equal(t, []string{hostCopyOldVolume}, run.removed)
+		require.Len(t, run.ui.ConfirmCalls, 2)
+		for _, lost := range []string{hostCopyOldVolume, "sessions", "logins", "changes made in the sandbox"} {
+			assert.Contains(t, run.ui.ConfirmCalls[1], lost)
+		}
+	})
+
+	t.Run("without an operator, or with --yes, it only warns", func(t *testing.T) {
+		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+			run.ui.IsInteractiveResult = false
+			run.ui.SetAssumeYes(true)
+		})
+
+		require.NoError(t, run.err)
+		assert.False(t, run.replaced)
+		assert.Empty(t, run.ui.ConfirmCalls)
+		assert.Contains(t, strings.Join(run.ui.WarnCalls, "\n"), "volume reset --agent opencode")
+		assert.Empty(t, run.removed)
+		assert.Equal(t, seededHome(), homeState(t))
+	})
+
+	t.Run("while the VM runs it only warns", func(t *testing.T) {
+		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+			run.mock.Sandboxes = []msb.SandboxHandle{&msbtest.MockSandboxHandle{
+				Name_: "agents-sandbox-vm-testproj-aBc1234D", Status_: msb.SandboxStatusRunning,
+			}}
+		})
+
+		require.NoError(t, run.err)
+		assert.False(t, run.replaced)
+		assert.Empty(t, run.ui.ConfirmCalls)
+		assert.NotEmpty(t, run.ui.WarnCalls)
+		assert.Equal(t, seededHome(), homeState(t))
+	})
+
+	t.Run("an unreviewed learning session is not discarded", func(t *testing.T) {
+		seed := seededHome()
+		seed.Learn = &state.LearnSession{HomeVolume: hostCopyOldVolume}
+
+		run := offerHostCopy(t, seed, nil)
+
+		require.NoError(t, run.err)
+		assert.False(t, run.replaced)
+		assert.Empty(t, run.ui.ConfirmCalls)
+		assert.Contains(t, strings.Join(run.ui.WarnCalls, "\n"), "config learn")
+	})
+
+	t.Run("a failed prompt changes nothing", func(t *testing.T) {
+		promptErr := errors.New("eof")
+		run := offerHostCopy(
+			t,
+			seededHome(),
+			func(run *hostCopyRun) { run.ui.ConfirmErr, run.ui.ConfirmResult = promptErr, false },
+		)
+
+		assert.False(t, run.replaced)
+		require.ErrorIs(t, run.err, promptErr)
+		require.ErrorContains(t, run.err, "confirm the home volume change")
+		assert.Equal(t, seededHome(), homeState(t))
+	})
+
+	t.Run("a failed second prompt changes nothing", func(t *testing.T) {
+		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+			run.ui.ConfirmFn = func(string) bool {
+				if len(run.ui.ConfirmCalls) == 2 {
+					run.ui.ConfirmErr = errors.New("eof")
+				}
+				return true
+			}
+		})
+
+		assert.False(t, run.replaced)
+		require.ErrorContains(t, run.err, "eof")
+		assert.Equal(t, seededHome(), homeState(t))
+	})
+}
+
+func corruptHostCopyState(t *testing.T) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(state.KeyDir(hostCopyKey), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(state.KeyDir(hostCopyKey), "state.yaml"),
+		[]byte("{ corrupt: ["), 0o600))
+}
+
+func TestForgetHostCopyAnswerReportsAStateItCannotWrite(t *testing.T) {
+	setupVolumeOpsFixtures(t)
+	corruptHostCopyState(t)
+
+	require.ErrorIs(t, ForgetHostCopyAnswer(hostCopyKey), state.ErrStateUnparsable)
+}
+
+func TestForgetHostCopyAnswerWithoutStateWritesNone(t *testing.T) {
+	setupVolumeOpsFixtures(t)
+
+	require.NoError(t, ForgetHostCopyAnswer(hostCopyKey))
+
+	_, err := state.ReadState(hostCopyKey)
+	require.ErrorIs(t, err, state.ErrStateNotFound)
+}
+
+func TestRecordHostCopyAnswerWithoutStateWritesNone(t *testing.T) {
+	setupVolumeOpsFixtures(t)
+
+	require.NoError(t, recordHostCopyAnswer(hostCopyKey, hostCopyOldVolume))
+
+	_, err := state.ReadState(hostCopyKey)
+	require.ErrorIs(t, err, state.ErrStateNotFound)
+}
+
+func TestHomeActionVolumesAndTheHostCopyAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  VolumeAction
+		settled string
+		asked   bool
+	}{
+		{"a reset volume is not asked about", ActionReset, "", false},
+		{"a migrated unsettled volume stays unsettled", ActionMigrate, "", true},
+		{"a migrated settled volume stays settled", ActionMigrate, hostCopyOldVolume, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock, ui := setupVolumeOpsFixtures(t)
+			seed := seededHome()
+			seed.HostCopySettledVolume = tc.settled
+			require.NoError(t, seedHomeState(hostCopyKey, seed))
+
+			newVolume, err := NewManager(docker.Get()).ApplyHomeAction(context.Background(), mock, hostCopyKey,
+				hostCopyOldVolume, image.ImageInfo{DockerTag: "img-tag", Ref: "img-tag", Digest: "sha256:new"},
+				tc.action, false, ui)
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.asked, homeState(t).HostCopySettledVolume != newVolume)
+		})
+	}
+}
+
+func TestEnsureNewHomeNeedsNoHostCopyQuestion(t *testing.T) {
+	mock, ui := setupVolumeOpsFixtures(t)
+
+	volumeName, _, err := NewManager(docker.Get()).EnsureNewHome(context.Background(), mock, hostCopyKey,
+		image.ImageInfo{DockerTag: "img-tag", Ref: "img-tag", Digest: "sha256:new"}, false,
+		state.Fingerprints{}, state.HomeState{}, ui)
+
+	require.NoError(t, err)
+	assert.Equal(t, volumeName, homeState(t).HostCopySettledVolume)
+}
+
+func TestForgetHostCopyAnswer(t *testing.T) {
+	setupVolumeOpsFixtures(t)
+	seed := seededHome()
+	seed.HostCopySettledVolume = hostCopyOldVolume
+	require.NoError(t, seedHomeState(hostCopyKey, seed))
+
+	require.NoError(t, ForgetHostCopyAnswer(hostCopyKey))
+
+	assert.Empty(t, homeState(t).HostCopySettledVolume)
+}

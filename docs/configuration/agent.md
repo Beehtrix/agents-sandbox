@@ -311,8 +311,28 @@ provision-host-config: true
 
 With it on, the whole host-config copy runs (for opencode2: `~/.config/opencode/**` and `auth.json`), while the snippet
 merge and `home:` mappings keep working. Leaving it off — the default — skips that copy entirely, so only the snippet
-merge and `home:` mappings apply. On the next run after turning provisioning off, previously drop-in-copied config and
-credential files are removed from existing home volumes so they cannot linger.
+merge and `home:` mappings apply.
+
+### Switching the drop-in copy off again
+
+Turning provisioning off removes no copied file from an existing home volume, because the launcher keeps no record of
+what it copied. Instead, `run` and `shell` offer a new home volume when the recorded one may hold a copy. That is every
+volume a run with provisioning on used, and every volume created by an earlier agents-sandbox version.
+
+- The first question starts a new home volume, as [`volume reset`]({% link commands.md %}) does. It holds nothing from
+  the old one: no copied settings, no sessions, no logins, and no changes made in the sandbox. Import what you want to
+  keep from the host first, or afterwards with `agents-sandbox run --setup`
+  ([experimental]({% link learn-your-setup.md %})).
+- The second question removes the old volume, with its sessions, logins, and changes made in the sandbox. If you answer
+  no, the old volume stays until you remove it or `volume prune` reclaims it.
+- If you decline the first question, the launcher does not ask about that volume again.
+  `agents-sandbox volume reset --rm` replaces it later.
+
+`--yes` answers neither question. Without a terminal, with `--yes`, while the project VM runs, or while the volume has
+an unreviewed learning session, the launcher only warns and changes nothing.
+
+The agent's main config file is still [reconciled](#settings-the-agent-writes-itself) at each start, so keys the copy
+wrote there are retracted, and the other files of its config-file family are removed.
 
 ### Authentication: file copy vs. env-secret
 

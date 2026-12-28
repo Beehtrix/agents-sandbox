@@ -77,6 +77,7 @@ type volCallbacks struct {
 	// already have moved files out of the source; migrate and reset have no
 	// session, so their replacement is safe to remove.
 	preserveReplacementOnCommitFailure bool
+	origin                             volumeOrigin
 }
 
 // OpsUI is the role set home-volume operations need to prefill, copy, and clean
@@ -122,6 +123,7 @@ func CmdMigrate(
 			return nil
 		},
 		preserveReplacementOnCommitFailure: false,
+		origin:                             originCopy,
 	}, ui)
 }
 
@@ -147,6 +149,7 @@ func CmdReset(
 			return nil
 		},
 		preserveReplacementOnCommitFailure: false,
+		origin:                             originImage,
 	}, ui)
 }
 
@@ -194,6 +197,7 @@ func CmdEdit(
 			return nil
 		},
 		preserveReplacementOnCommitFailure: true,
+		origin:                             originSession,
 	}, ui)
 }
 
@@ -270,7 +274,7 @@ func volumeOp(
 
 	// The operation replaced the volume a pending recovered-volume marker may
 	// still record, so commitNewHomeVolume clears it.
-	if err := commitNewHomeVolume(k, st.HomeVolume, newVolumeName, info.Digest, true); err != nil {
+	if err := commitNewHomeVolume(k, st.HomeVolume, newVolumeName, info.Digest, true, cbs.origin); err != nil {
 		return handleCommitFailure(
 			ctx, client, vm, newVolumeName, err, cbs.preserveReplacementOnCommitFailure, ui,
 		)

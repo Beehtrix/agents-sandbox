@@ -269,7 +269,7 @@ func PrepareSandbox(
 		}},
 		{ID: lifecycle.EnsureImage, Run: func() error {
 			return ensureImageStage(
-				ctx, client, dclient, session, &decision, assessment, &home, skipVM, ui,
+				ctx, client, dclient, session, &decision, assessment, &home, skipVM, opts, ui,
 			)
 		}},
 		{ID: lifecycle.PlanReconfig, Run: func() error {
@@ -664,9 +664,10 @@ func chooseAbsentImageUpgradePlan(
 }
 
 // ensureImageStage runs the ensure-image stage: it materializes the chosen
-// image target, commits a deferred fresh home from that image, and persists an
-// explicit don't-offer mark once the image and home are settled. skipVM never
-// writes the offered mark.
+// image target, commits a deferred fresh home from that image, persists an
+// explicit don't-offer mark once the image and home are settled, and settles
+// the question of an earlier host copy on the home volume. skipVM never writes
+// the offered mark or asks.
 func ensureImageStage(
 	ctx context.Context,
 	client msb.Client,
@@ -676,6 +677,7 @@ func ensureImageStage(
 	assessment reconfigAssessment,
 	home *preparedHome,
 	skipVM bool,
+	opts options.RunOptions,
 	ui homeUI,
 ) error {
 	if err := materializeImageDecision(ctx, dclient, session, decision, assessment, home, skipVM, ui); err != nil {
@@ -684,9 +686,37 @@ func ensureImageStage(
 	if err := commitPendingFreshHome(ctx, client, session.key, decision.RunInfo, home, ui); err != nil {
 		return err
 	}
-	if !skipVM {
-		persistOfferedVersion(session.key, decision.OfferedVersion, ui)
+	if skipVM {
+		return nil
 	}
+	persistOfferedVersion(session.key, decision.OfferedVersion, ui)
+	return settleHostCopy(ctx, dclient, session.key, decision.RunInfo, home, opts.ProvisionsHostConfig(), ui)
+}
+
+// settleHostCopy marks the home volume before a run copies host config into it,
+// and otherwise offers to replace one that may still hold such a copy.
+func settleHostCopy(
+	ctx context.Context,
+	dclient docker.Client,
+	k state.Key,
+	imageInfo image.ImageInfo,
+	home *preparedHome,
+	provisionsHostConfig bool,
+	ui homeUI,
+) error {
+	if provisionsHostConfig {
+		return volume.ForgetHostCopyAnswer(k)
+	}
+	replaced, err := volume.OfferHomeWithoutHostCopy(ctx, dclient, k, imageInfo, ui)
+	if !replaced {
+		return err
+	}
+	replacement, err := state.ReadState(k)
+	if err != nil {
+		return fmt.Errorf("read the new home volume: %w", err)
+	}
+	home.homeVolume = replacement.HomeVolume
+	home.homeState = *replacement
 	return nil
 }
 
