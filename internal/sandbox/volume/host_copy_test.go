@@ -18,6 +18,7 @@ import (
 	"github.com/inoio/agents-sandbox/internal/sandbox/image"
 	"github.com/inoio/agents-sandbox/internal/sandbox/msb"
 	"github.com/inoio/agents-sandbox/internal/sandbox/msb/msbtest"
+	"github.com/inoio/agents-sandbox/internal/sandbox/naming"
 	"github.com/inoio/agents-sandbox/internal/sandbox/state"
 	"github.com/inoio/agents-sandbox/internal/termio/termiotest"
 )
@@ -174,18 +175,33 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 		assert.Equal(t, 1, run.ui.DiscardTypeAheadCalls)
 	})
 
-	t.Run("without an operator, or with --yes, it only warns", func(t *testing.T) {
-		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
-			run.ui.IsInteractiveResult = false
-			run.ui.SetAssumeYes(true)
-		})
+	t.Run("without an interactive operator, it gives terminal-specific guidance", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			hasTerminal bool
+			assumeYes   bool
+		}{
+			{name: "without a terminal"},
+			{name: "with --yes", hasTerminal: true, assumeYes: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+					run.ui.HasTerminalResult = tc.hasTerminal
+					run.ui.IsInteractiveResult = false
+					run.ui.SetAssumeYes(tc.assumeYes)
+				})
 
-		require.NoError(t, run.err)
-		assert.False(t, run.replaced)
-		assert.Empty(t, run.ui.ConfirmCalls)
-		assert.Contains(t, strings.Join(run.ui.WarnCalls, "\n"), "volume reset --agent opencode")
-		assert.Empty(t, run.removed)
-		assert.Equal(t, seededHome(), homeState(t))
+				require.NoError(t, run.err)
+				assert.False(t, run.replaced)
+				assert.Empty(t, run.ui.ConfirmCalls)
+				warnings := strings.Join(run.ui.WarnCalls, "\n")
+				assert.Contains(t, warnings, "interactive terminal without `--yes`")
+				assert.NotContains(t, warnings, "stop the VM")
+				assert.Contains(t, warnings, "volume reset --agent opencode")
+				assert.Empty(t, run.removed)
+				assert.Equal(t, seededHome(), homeState(t))
+			})
+		}
 	})
 
 	t.Run("with a VM that is not safely inactive it only warns", func(t *testing.T) {
@@ -197,7 +213,10 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 			require.NoError(t, run.err)
 			assert.False(t, run.replaced)
 			assert.Empty(t, run.ui.ConfirmCalls)
-			assert.Contains(t, strings.Join(run.ui.WarnCalls, "\n"), "volume reset --agent opencode")
+			warnings := strings.Join(run.ui.WarnCalls, "\n")
+			assert.Contains(t, warnings, "stop any running project VM")
+			assert.Contains(t, warnings, "launcher can confirm none are active")
+			assert.Contains(t, warnings, "volume reset --agent opencode")
 			assert.Equal(t, seededHome(), homeState(t))
 		}
 	})
@@ -234,6 +253,32 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 		assert.True(t, run.replaced)
 	})
 
+	t.Run("a failed removal names VMs already removed and says no new volume was recorded", func(t *testing.T) {
+		removed := hostCopyVM(msb.SandboxStatusStopped)
+		removed.Name_ = "previously-stopped-vm"
+		removed.Cfg = &msb.SandboxConfig{
+			Labels: naming.ProjectSandboxLabels(hostCopyKey.Slug, hostCopyKey.Agent, "", ""),
+		}
+		failed := hostCopyVM(msb.SandboxStatusStopped)
+		failed.RemoveErr = errors.New("busy")
+
+		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+			run.mock.Sandboxes = []msb.SandboxHandle{removed, failed}
+			answers(true)(run)
+		})
+
+		require.NoError(t, run.err)
+		assert.False(t, run.replaced)
+		assert.True(t, removed.DidRemove())
+		assert.False(t, failed.DidRemove())
+		warnings := strings.Join(run.ui.WarnCalls, "\n")
+		assert.Contains(t, warnings, removed.Name())
+		assert.Contains(t, warnings, failed.Name())
+		assert.Contains(t, warnings, "no new home volume was recorded")
+		assert.NotContains(t, warnings, "nothing was changed")
+		assert.Equal(t, hostCopyOldVolume, homeState(t).HomeVolume)
+	})
+
 	for name, broken := range map[string]func(*testing.T, *hostCopyRun){
 		"a VM that cannot be removed": func(_ *testing.T, run *hostCopyRun) {
 			stuck := hostCopyVM(msb.SandboxStatusStopped)
@@ -268,7 +313,7 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 			require.NoError(t, run.err)
 			assert.False(t, run.replaced)
 			assert.Equal(t, hostCopyOldVolume, homeState(t).HomeVolume)
-			assert.Contains(t, strings.Join(run.ui.WarnCalls, "\n"), "was not applied")
+			assert.Contains(t, strings.Join(run.ui.WarnCalls, "\n"), "could not be completed")
 		})
 	}
 
@@ -393,7 +438,7 @@ func TestOfferHomeWithoutHostCopyDropsAnAnswerThatWentStale(t *testing.T) {
 
 				require.NoError(t, run.err)
 				assert.False(t, run.replaced)
-				assert.Contains(t, strings.Join(run.ui.WarnCalls, "\n"), "was not applied")
+				assert.Contains(t, strings.Join(run.ui.WarnCalls, "\n"), "could not be completed")
 				assert.Equal(t, changed, homeState(t))
 			})
 		}

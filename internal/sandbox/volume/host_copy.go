@@ -61,9 +61,21 @@ func OfferHomeWithoutHostCopy(
 			"then start a new home volume with `%s`.", resetCommand)
 		return false, nil
 	}
-	if !canReplaceHome(ctx, k, ui) {
-		ui.Warnf("To start with a new home volume, stop the VM and run again to be asked, or run `%s` "+
-			"(--rm also removes the old one, with its sessions, logins and changes made in the sandbox).", resetCommand)
+	if !ui.IsInteractive() {
+		ui.Warnf(
+			"To start with a new home volume, rerun in an interactive terminal without `--yes` to be asked, or run `%s` "+
+				"(--rm also removes the old one, with its sessions, logins and changes made in the sandbox).",
+			resetCommand,
+		)
+		return false, nil
+	}
+	if !projectVMsAreSafelyInactive(ctx, k) {
+		ui.Warnf(
+			"To start with a new home volume, stop any running project VM and make sure the launcher can confirm none are active, "+
+				"then run again to be asked, or run `%s` "+
+				"(--rm also removes the old one, with its sessions, logins and changes made in the sandbox).",
+			resetCommand,
+		)
 		return false, nil
 	}
 
@@ -91,7 +103,7 @@ func OfferHomeWithoutHostCopy(
 	}
 	switch {
 	case errors.Is(err, errHostCopyAnswerDropped):
-		ui.Warnf("Your answer was not applied and nothing was changed: %v. Run again to be asked.", err)
+		ui.Warnf("Your answer could not be completed; no new home volume was recorded: %v. Run again to be asked.", err)
 		return false, nil
 	case err != nil:
 		return false, err
@@ -104,10 +116,8 @@ func OfferHomeWithoutHostCopy(
 	return replace, nil
 }
 
-// canReplaceHome reports whether an operator can be asked and no VM may be
-// using the home volume.
-func canReplaceHome(ctx context.Context, k state.Key, ui HostCopyUI) bool {
-	return ui.IsInteractive() && requireNoActiveVM(ctx, k) == nil
+func projectVMsAreSafelyInactive(ctx context.Context, k state.Key) bool {
+	return requireNoActiveVM(ctx, k) == nil
 }
 
 // requireNoActiveVM drops the answer while a VM of the project is not safely
@@ -152,10 +162,19 @@ func removeProjectVMs(ctx context.Context, k state.Key) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
 	}
+	var removed []string
 	for _, handle := range sandboxes {
-		if err := handle.Remove(ctx); err != nil && !msb.IsNotFound(err) {
+		if err := handle.Remove(ctx); err != nil {
+			if msb.IsNotFound(err) {
+				continue
+			}
+			if len(removed) > 0 {
+				return fmt.Errorf("%w: removed stopped VM(s) %q; remove sandbox %q: %w",
+					errHostCopyAnswerDropped, removed, handle.Name(), err)
+			}
 			return fmt.Errorf("%w: remove sandbox %q: %w", errHostCopyAnswerDropped, handle.Name(), err)
 		}
+		removed = append(removed, handle.Name())
 	}
 	return nil
 }
