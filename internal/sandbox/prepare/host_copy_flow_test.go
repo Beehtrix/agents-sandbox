@@ -161,7 +161,7 @@ func TestSettleHostCopyKeepsTheHomeItDidNotReplace(t *testing.T) {
 	assert.Equal(t, "planned-vol", home.homeVolume)
 }
 
-func TestSettleHostCopyForgetsLiveVMFactsAfterPartialRemoval(t *testing.T) {
+func TestSettleHostCopyStopsAfterPartialVMRemoval(t *testing.T) {
 	configpathstest.WithMockConfigPaths(t)
 	installPrepareSandboxDockerMock(t)
 	mock := installPrepareSandboxMSBMock(t)
@@ -186,15 +186,14 @@ func TestSettleHostCopyForgetsLiveVMFactsAfterPartialRemoval(t *testing.T) {
 	err := settleHostCopy(context.Background(), docker.Get(), key, image.ImageInfo{Digest: "sha256:abc123"},
 		home, &live, &ui)
 
-	require.NoError(t, err)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "removed stopped VM(s)")
+	require.ErrorContains(t, err, vm.ProjectVMName(key))
+	require.ErrorContains(t, err, "busy")
+	require.ErrorContains(t, err, "run agents-sandbox again")
 	assert.True(t, first.DidRemove())
 	assert.False(t, second.DidRemove())
-	assert.Equal(
-		t,
-		liveProjectVM{},
-		live,
-		"planning must not use facts for a VM removed before the later removal failed",
-	)
+	assert.Same(t, first, live.handle, "the run must stop instead of continuing with invalidated VM facts")
 	assert.Equal(t, "home-vol", home.homeVolume, "a partial removal must not commit a replacement home")
 }
 
@@ -232,6 +231,55 @@ func TestPrepareSandboxReplacesTheStoppedVMOfAConfirmedSwitchOff(t *testing.T) {
 	assert.True(t, stopped.DidRemove())
 	assert.False(t, stopped.DidDestroy(), "the run still planned with the removed VM")
 	assert.NotEqual(t, "home-vol", sess.HomeVolume)
+}
+
+func TestPrepareSandboxStopsAfterPartialHostCopyVMRemoval(t *testing.T) {
+	configpathstest.WithMockConfigPaths(t)
+	installPrepareSandboxDockerMock(t)
+	key := state.Key{Slug: git.MustCheckoutSlug(), Agent: "opencode2"}
+	mock, connectSb := newExistingProjectVMMock(t, key, msb.SandboxStatusStopped)
+	mock.CreatedSandbox = connectSb
+	handle, err := mock.GetSandbox(context.Background(), vm.ProjectVMName(key))
+	require.NoError(t, err)
+	removed, ok := handle.(*msbtest.MockSandboxHandle)
+	require.True(t, ok)
+	secondConnected := false
+	survivor := &msbtest.MockSandboxHandle{
+		Name_:     vm.ProjectVMName(key),
+		Status_:   msb.SandboxStatusStopped,
+		RemoveErr: errors.New("busy"),
+		ConnectOrStartFn: func(context.Context) (msb.Sandbox, bool, error) {
+			secondConnected = true
+			return connectSb, true, nil
+		},
+	}
+	mock.Sandboxes = []msb.SandboxHandle{removed, survivor}
+	mock.GetSandboxFn = func(context.Context, string) (msb.SandboxHandle, error) {
+		if removed.DidRemove() {
+			return survivor, nil
+		}
+		return removed, nil
+	}
+	msbtest.WithMsbMock(t, mock)
+	require.NoError(t, seedHomeState(key, state.HomeState{
+		HomeVolume: "home-vol", ImageDigest: "sha256:abc123",
+		AgentVersion: "1.0.0", AgentSource: state.AgentSourceTool,
+	}))
+	provision := false
+	ui := termiotest.NewTestMock(t)
+	ui.HasTerminalResult, ui.IsInteractiveResult, ui.ConfirmResult = true, true, true
+
+	sess, err := PrepareSandbox(context.Background(),
+		sandboxRunOptions(t, options.RunOptions{Agent: "opencode2", ProvisionHostConfig: &provision}), false, &ui)
+
+	require.Nil(t, sess)
+	require.ErrorContains(t, err, "removed stopped VM(s)")
+	require.ErrorContains(t, err, removed.Name())
+	require.ErrorContains(t, err, survivor.Name())
+	require.ErrorContains(t, err, "run agents-sandbox again")
+	assert.True(t, removed.DidRemove())
+	assert.False(t, survivor.DidRemove())
+	assert.False(t, secondConnected, "the run reconnected to a VM after its assessed facts were invalidated")
 }
 
 func TestOptInRunRearmsHostCopyAfterAConcurrentDecline(t *testing.T) {

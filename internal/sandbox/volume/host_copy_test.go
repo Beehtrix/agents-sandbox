@@ -28,12 +28,11 @@ var hostCopyKey = state.Key{Slug: "testproj-aBc1234D", Agent: "opencode"}
 const hostCopyOldVolume = "agents-sandbox-home-testproj-aBc1234D-old"
 
 type hostCopyRun struct {
-	mock               *msbtest.MockMsbClient
-	ui                 *termiotest.Mock
-	removed            []string
-	replaced           bool
-	vmFactsInvalidated bool
-	err                error
+	mock     *msbtest.MockMsbClient
+	ui       *termiotest.Mock
+	removed  []string
+	replaced bool
+	err      error
 }
 
 func offerHostCopy(t *testing.T, seed state.HomeState, configure func(*hostCopyRun)) *hostCopyRun {
@@ -51,7 +50,7 @@ func offerHostCopy(t *testing.T, seed state.HomeState, configure func(*hostCopyR
 	}
 	result, err := OfferHomeWithoutHostCopy(context.Background(), docker.Get(), hostCopyKey,
 		image.ImageInfo{DockerTag: "img-tag", Ref: "img-tag", Digest: "sha256:new"}, ui)
-	run.replaced, run.vmFactsInvalidated, run.err = result.Replaced, result.VMFactsInvalidated, err
+	run.replaced, run.err = result.Replaced, err
 	return run
 }
 
@@ -236,7 +235,6 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 		})
 		require.NoError(t, run.err)
 		assert.False(t, stopped.DidRemove(), "a declined question removed the VM")
-		assert.False(t, run.vmFactsInvalidated)
 
 		run = offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
 			run.mock.Sandboxes = []msb.SandboxHandle{stopped}
@@ -244,7 +242,6 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 		})
 		require.NoError(t, run.err)
 		assert.True(t, run.replaced)
-		assert.True(t, run.vmFactsInvalidated)
 		assert.True(t, stopped.DidRemove())
 		require.Len(t, run.ui.ConfirmCalls, 1)
 		assert.Contains(t, run.ui.ConfirmCalls[0], "stopped project VM")
@@ -264,16 +261,11 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 
 		require.NoError(t, run.err)
 		assert.True(t, run.replaced)
-		assert.True(t, run.vmFactsInvalidated)
 		assert.True(t, later.DidRemove(), "a missing VM skipped a later stopped VM")
 	})
 
-	t.Run("a failed removal names VMs already removed and says no new volume was recorded", func(t *testing.T) {
-		removed := hostCopyVM(msb.SandboxStatusStopped)
-		removed.Name_ = "previously-stopped-vm"
-		removed.Cfg = &msb.SandboxConfig{
-			Labels: naming.ProjectSandboxLabels(hostCopyKey.Slug, hostCopyKey.Agent, "", ""),
-		}
+	t.Run("a failed removal names VMs already removed and asks to run again", func(t *testing.T) {
+		removed := hostCopyVMWithName("previously-stopped-vm")
 		failed := hostCopyVM(msb.SandboxStatusStopped)
 		failed.RemoveErr = errors.New("busy")
 
@@ -282,16 +274,15 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 			answers(true)(run)
 		})
 
-		require.NoError(t, run.err)
+		require.Error(t, run.err)
 		assert.False(t, run.replaced)
-		assert.True(t, run.vmFactsInvalidated)
 		assert.True(t, removed.DidRemove())
 		assert.False(t, failed.DidRemove())
-		warnings := strings.Join(run.ui.WarnCalls, "\n")
-		assert.Contains(t, warnings, removed.Name())
-		assert.Contains(t, warnings, failed.Name())
-		assert.Contains(t, warnings, "no new home volume was recorded")
-		assert.NotContains(t, warnings, "nothing was changed")
+		require.ErrorContains(t, run.err, removed.Name())
+		require.ErrorContains(t, run.err, failed.Name())
+		require.ErrorContains(t, run.err, "run agents-sandbox again")
+		require.NotContains(t, run.err.Error(), "already gone")
+		assert.NotContains(t, strings.Join(run.ui.WarnCalls, "\n"), "could not be completed")
 		assert.Equal(t, hostCopyOldVolume, homeState(t).HomeVolume)
 	})
 
@@ -328,7 +319,6 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 
 			require.NoError(t, run.err)
 			assert.False(t, run.replaced)
-			assert.False(t, run.vmFactsInvalidated)
 			assert.Equal(t, hostCopyOldVolume, homeState(t).HomeVolume)
 			assert.Contains(t, strings.Join(run.ui.WarnCalls, "\n"), "could not be completed")
 		})
@@ -390,8 +380,7 @@ func TestDroppedHostCopyAnswersKeepTheirCause(t *testing.T) {
 	mock, _ := setupVolumeOpsFixtures(t)
 	down := errors.New("runtime down")
 	mock.ListSandboxesErr = down
-	vmFactsInvalidated, listErr := removeProjectVMs(context.Background(), hostCopyKey)
-	assert.False(t, vmFactsInvalidated)
+	listErr := removeProjectVMs(context.Background(), hostCopyKey)
 
 	for _, err := range []error{
 		requireNoActiveVM(context.Background(), hostCopyKey),
@@ -405,8 +394,7 @@ func TestDroppedHostCopyAnswersKeepTheirCause(t *testing.T) {
 	stuck := hostCopyVM(msb.SandboxStatusStopped)
 	stuck.RemoveErr = busy
 	mock.ListSandboxesErr, mock.Sandboxes = nil, []msb.SandboxHandle{stuck}
-	removedVM, err := removeProjectVMs(context.Background(), hostCopyKey)
-	assert.False(t, removedVM)
+	err := removeProjectVMs(context.Background(), hostCopyKey)
 	require.ErrorIs(t, err, busy)
 	require.NotContains(t, err.Error(), "removed stopped VM(s)")
 
@@ -414,17 +402,19 @@ func TestDroppedHostCopyAnswersKeepTheirCause(t *testing.T) {
 	failed := hostCopyVM(msb.SandboxStatusStopped)
 	failed.RemoveErr = busy
 	mock.Sandboxes = []msb.SandboxHandle{removed, failed}
-	removedVM, err = removeProjectVMs(context.Background(), hostCopyKey)
-	assert.True(t, removedVM)
-	require.ErrorIs(t, err, errHostCopyAnswerDropped)
+	err = removeProjectVMs(context.Background(), hostCopyKey)
+	require.NotErrorIs(t, err, errHostCopyAnswerDropped)
 	require.ErrorIs(t, err, busy)
+	require.ErrorContains(t, err, removed.Name())
+	require.ErrorContains(t, err, failed.Name())
+	require.ErrorContains(t, err, "run agents-sandbox again")
+	require.NotContains(t, err.Error(), "already gone")
 	require.True(t, removed.DidRemove())
 	require.False(t, failed.DidRemove())
 
 	require.NoError(t, os.MkdirAll(filepath.Dir(state.ProjectVMLockDir(hostCopyKey)), 0o755))
 	require.NoError(t, os.WriteFile(state.ProjectVMLockDir(hostCopyKey), nil, 0o600))
-	vmFactsInvalidated, err = replaceHome(context.Background(), docker.Get(), hostCopyKey, image.ImageInfo{}, nil, nil)
-	assert.False(t, vmFactsInvalidated)
+	err = replaceHome(context.Background(), docker.Get(), hostCopyKey, image.ImageInfo{}, nil, nil)
 	require.ErrorIs(t, err, errHostCopyAnswerDropped)
 	require.ErrorIs(t, err, syscall.ENOTDIR)
 	err = settleHostCopyVolume(hostCopyKey, hostCopyOldVolume, nil)
@@ -432,45 +422,70 @@ func TestDroppedHostCopyAnswersKeepTheirCause(t *testing.T) {
 	require.ErrorIs(t, err, syscall.ENOTDIR)
 }
 
-func TestRemoveProjectVMsReportsFactInvalidation(t *testing.T) {
+func TestRemoveProjectVMsReportsPartialRemoval(t *testing.T) {
 	mock, _ := setupVolumeOpsFixtures(t)
 
 	t.Run("no VMs", func(t *testing.T) {
 		mock.Sandboxes = nil
 
-		invalidated, err := removeProjectVMs(context.Background(), hostCopyKey)
+		err := removeProjectVMs(context.Background(), hostCopyKey)
 
 		require.NoError(t, err)
-		assert.False(t, invalidated)
 	})
 
 	t.Run("a VM was already gone before a later removal failed", func(t *testing.T) {
 		gone := hostCopyVM(msb.SandboxStatusStopped)
 		gone.RemoveErr = &msbSdk.Error{Kind: msbSdk.ErrSandboxNotFound}
 		failed := hostCopyVM(msb.SandboxStatusStopped)
-		failed.RemoveErr = errors.New("busy")
+		busy := errors.New("busy")
+		failed.RemoveErr = busy
 		mock.Sandboxes = []msb.SandboxHandle{gone, failed}
 
-		invalidated, err := removeProjectVMs(context.Background(), hostCopyKey)
+		err := removeProjectVMs(context.Background(), hostCopyKey)
 
-		require.True(t, invalidated)
-		require.ErrorIs(t, err, errHostCopyAnswerDropped)
+		require.NotErrorIs(t, err, errHostCopyAnswerDropped)
+		require.ErrorIs(t, err, busy)
+		require.ErrorContains(t, err, gone.Name())
+		require.ErrorContains(t, err, "already gone")
 		require.ErrorContains(t, err, "busy")
+		require.ErrorContains(t, err, "run agents-sandbox again")
+		require.NotContains(t, err.Error(), "removed stopped VM(s)")
+	})
+
+	t.Run("a removed VM and an already-gone VM precede a later removal failure", func(t *testing.T) {
+		removed := hostCopyVMWithName("removed-stopped-vm")
+		gone := hostCopyVMWithName("already-gone-vm")
+		gone.RemoveErr = &msbSdk.Error{Kind: msbSdk.ErrSandboxNotFound}
+		failed := hostCopyVMWithName("failed-stopped-vm")
+		busy := errors.New("busy")
+		failed.RemoveErr = busy
+		mock.Sandboxes = []msb.SandboxHandle{removed, gone, failed}
+
+		err := removeProjectVMs(context.Background(), hostCopyKey)
+
+		require.NotErrorIs(t, err, errHostCopyAnswerDropped)
+		require.ErrorIs(t, err, busy)
+		require.ErrorContains(t, err, removed.Name())
+		require.ErrorContains(t, err, gone.Name())
+		require.ErrorContains(t, err, failed.Name())
+		require.ErrorContains(t, err, "removed stopped VM(s)")
+		require.ErrorContains(t, err, "already gone")
+		require.ErrorContains(t, err, "run agents-sandbox again")
+		require.True(t, removed.DidRemove())
 	})
 
 	t.Run("all VMs were removed", func(t *testing.T) {
 		stopped := hostCopyVM(msb.SandboxStatusStopped)
 		mock.Sandboxes = []msb.SandboxHandle{stopped}
 
-		invalidated, err := removeProjectVMs(context.Background(), hostCopyKey)
+		err := removeProjectVMs(context.Background(), hostCopyKey)
 
 		require.NoError(t, err)
-		assert.True(t, invalidated)
 		assert.True(t, stopped.DidRemove())
 	})
 }
 
-func TestOfferHomeWithoutHostCopyReportsInvalidatedVMFactsOnCommitError(t *testing.T) {
+func TestOfferHomeWithoutHostCopyReportsCommitErrorAfterVMRemoval(t *testing.T) {
 	mock, ui := setupVolumeOpsFixtures(t)
 	ui.IsInteractiveResult, ui.ConfirmResult = true, true
 	require.NoError(t, seedHomeState(hostCopyKey, seededHome()))
@@ -491,7 +506,6 @@ func TestOfferHomeWithoutHostCopyReportsInvalidatedVMFactsOnCommitError(t *testi
 		image.ImageInfo{DockerTag: "img-tag", Ref: "img-tag", Digest: "sha256:new"}, ui)
 
 	require.ErrorIs(t, err, writeErr)
-	assert.True(t, result.VMFactsInvalidated)
 	assert.False(t, result.Replaced)
 	assert.True(t, stopped.DidRemove())
 }
@@ -516,6 +530,16 @@ func changeHomeState(t *testing.T, change func(*state.HomeState)) {
 
 func hostCopyVM(status msb.SandboxStatus) *msbtest.MockSandboxHandle {
 	return &msbtest.MockSandboxHandle{Name_: "agents-sandbox-vm-testproj-aBc1234D", Status_: status}
+}
+
+func hostCopyVMWithName(name string) *msbtest.MockSandboxHandle {
+	return &msbtest.MockSandboxHandle{
+		Name_:   name,
+		Status_: msb.SandboxStatusStopped,
+		Cfg: &msb.SandboxConfig{
+			Labels: naming.ProjectSandboxLabels(hostCopyKey.Slug, hostCopyKey.Agent, "", ""),
+		},
+	}
 }
 
 func TestOfferHomeWithoutHostCopyDropsAnAnswerThatWentStale(t *testing.T) {
@@ -554,7 +578,6 @@ func TestOfferHomeWithoutHostCopyDropsAnAnswerThatWentStale(t *testing.T) {
 
 				require.NoError(t, run.err)
 				assert.False(t, run.replaced)
-				assert.False(t, run.vmFactsInvalidated)
 				assert.Contains(t, strings.Join(run.ui.WarnCalls, "\n"), "could not be completed")
 				assert.Equal(t, changed, homeState(t))
 			})

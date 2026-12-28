@@ -58,9 +58,10 @@ under `--dry-run-vm`):
   lock: the recorded volume is the one asked about, no VM is active, no learning session is pending, and
   `HostCopySettledVolume` still holds this question's unique open marker (`asked:<token>`) written before the question.
   A host copy or a later question overwrites the marker, so an earlier answer cannot settle. A yes removes the stopped
-  VMs inside that check, before recording the new volume. If one VM is removed but a later removal fails, the replacement
-  is dropped and the run forgets its assessed VM facts before planning; the old volume remains. Otherwise, and when the
-  project-VM lock is busy or a removal fails before any VM was removed, the launcher warns and records nothing.
+  VMs inside that check, before recording the new volume. If a VM is removed or found already gone before a later removal
+  fails, the replacement is dropped and the run stops with an error naming the changed VM(s), the failed removal, and a
+  rerun instruction; the old volume remains. When the project-VM lock is busy or a removal fails before any VM was
+  removed or found already gone, the launcher warns and records nothing.
 
 ## Retired drop-in copies
 

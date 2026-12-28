@@ -719,7 +719,7 @@ func settleHostCopy(
 	ui homeUI,
 ) error {
 	offer, err := volume.OfferHomeWithoutHostCopy(ctx, dclient, k, imageInfo, ui)
-	if offer.VMFactsInvalidated || offer.Replaced {
+	if offer.Replaced {
 		*live = liveProjectVM{}
 	}
 	if !offer.Replaced {

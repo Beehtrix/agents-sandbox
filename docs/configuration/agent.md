@@ -331,7 +331,9 @@ sandbox. Import what you want to keep from the host first, or afterwards with `a
 
 With a running VM or one whose status cannot be read, without a terminal, with `--yes`, or while the volume has an
 unreviewed learning session, the launcher only warns and changes nothing. An answer is also dropped with a warning if
-the project changed while the question was open, or if the stopped VM cannot be removed.
+the project changed while the question was open, the project-VM lock is busy, or a removal fails before any VM was
+removed or found already gone. If a VM was removed or found already gone before a later removal fails, the run stops
+with an error naming the affected VMs and failed removal and telling you to run again; the old home volume remains.
 
 ### Authentication: file copy vs. env-secret
 

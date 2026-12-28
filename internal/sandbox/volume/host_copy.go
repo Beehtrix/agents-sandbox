@@ -26,12 +26,9 @@ type HostCopyUI interface {
 // that neither happened in between.
 const openQuestionPrefix = "asked:"
 
-// HomeWithoutHostCopyResult reports whether the offer replaced the home volume
-// and whether any VM facts were invalidated. A removal can happen even when the
-// offer cannot finish.
+// HomeWithoutHostCopyResult reports whether the offer replaced the home volume.
 type HomeWithoutHostCopyResult struct {
-	Replaced           bool
-	VMFactsInvalidated bool
+	Replaced bool
 }
 
 // errHostCopyAnswerDropped reports why the answer to the host-copy question
@@ -112,16 +109,16 @@ func OfferHomeWithoutHostCopy(
 	}
 	var result HomeWithoutHostCopyResult
 	if replace {
-		result.VMFactsInvalidated, err = replaceHome(ctx, dclient, k, info, stillAsAsked, ui)
+		err = replaceHome(ctx, dclient, k, info, stillAsAsked, ui)
 	} else {
 		err = settleHostCopyVolume(k, old, stillAsAsked)
 	}
 	switch {
 	case errors.Is(err, errHostCopyAnswerDropped):
 		ui.Warnf("Your answer could not be completed; no new home volume was recorded: %v. Run again to be asked.", err)
-		return result, nil
+		return HomeWithoutHostCopyResult{}, nil
 	case err != nil:
-		return result, err
+		return HomeWithoutHostCopyResult{}, err
 	case replace:
 		result.Replaced = true
 		ui.Infof("Keeping the old volume %q. `agents-sandbox volume remove %s` or `agents-sandbox volume prune` "+
@@ -146,7 +143,7 @@ func requireNoActiveVM(ctx context.Context, k state.Key) error {
 }
 
 // replaceHome resets the home volume under the project-VM lock, so no launch
-// starts a VM meanwhile. The commit removes the stopped VMs, which mount the old
+// starts a VM meanwhile. The commit removes stopped VMs, which mount the old
 // volume, once guard holds.
 func replaceHome(
 	ctx context.Context,
@@ -155,58 +152,64 @@ func replaceHome(
 	info image.ImageInfo,
 	guard func(*state.HomeState) error,
 	ui OpsUI,
-) (bool, error) {
+) error {
 	release, err := state.LockProjectVMForDestroy(k, k.Slug, false, false)
 	if err != nil {
-		return false, fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
+		return fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
 	}
 	defer release()
 	// The reset refuses an active VM with an error; here it only drops the answer.
 	if err = requireNoActiveVM(ctx, k); err != nil {
-		return false, err
+		return err
 	}
-	var vmFactsInvalidated bool
-	err = resetHome(ctx, dclient, k, "", info, false, false, func(cur *state.HomeState) error {
+	return resetHome(ctx, dclient, k, "", info, false, false, func(cur *state.HomeState) error {
 		if guardErr := guard(cur); guardErr != nil {
 			return guardErr
 		}
-		invalidated, removeErr := removeProjectVMs(ctx, k)
-		vmFactsInvalidated = invalidated
-		return removeErr
+		return removeProjectVMs(ctx, k)
 	}, ui)
-	return vmFactsInvalidated, err
 }
 
-// removeProjectVMs reports whether a removal succeeded or a listed VM was
-// already gone, even when a later removal fails.
-func removeProjectVMs(ctx context.Context, k state.Key) (bool, error) {
+func removeProjectVMs(ctx context.Context, k state.Key) error {
 	sandboxes, err := projectSandboxes(ctx, msb.Get(), k)
 	if err != nil {
-		return false, fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
+		return fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
 	}
 	var removed []string
-	var vmFactsInvalidated bool
+	var alreadyGone []string
 	for _, handle := range sandboxes {
 		if err := handle.Remove(ctx); err != nil {
 			if msb.IsNotFound(err) {
-				vmFactsInvalidated = true
+				alreadyGone = append(alreadyGone, handle.Name())
 				continue
 			}
-			if len(removed) > 0 {
-				return true, fmt.Errorf("%w: removed stopped VM(s) %q; remove sandbox %q: %w",
-					errHostCopyAnswerDropped, removed, handle.Name(), err)
+			switch {
+			case len(removed) > 0 && len(alreadyGone) > 0:
+				return fmt.Errorf(
+					"removed stopped VM(s) %q and found stopped VM(s) %q already gone; "+
+						"could not remove sandbox %q: %w; run agents-sandbox again",
+					removed, alreadyGone, handle.Name(), err,
+				)
+			case len(removed) > 0:
+				return fmt.Errorf(
+					"removed stopped VM(s) %q; could not remove sandbox %q: %w; run agents-sandbox again",
+					removed, handle.Name(), err,
+				)
+			case len(alreadyGone) > 0:
+				return fmt.Errorf(
+					"stopped VM(s) %q were already gone; could not remove sandbox %q: %w; run agents-sandbox again",
+					alreadyGone, handle.Name(), err,
+				)
+			default:
+				return fmt.Errorf(
+					"%w: remove sandbox %q: %w",
+					errHostCopyAnswerDropped, handle.Name(), err,
+				)
 			}
-			return vmFactsInvalidated, fmt.Errorf(
-				"%w: remove sandbox %q: %w",
-				errHostCopyAnswerDropped,
-				handle.Name(),
-				err,
-			)
 		}
 		removed = append(removed, handle.Name())
-		vmFactsInvalidated = true
 	}
-	return vmFactsInvalidated, nil
+	return nil
 }
 
 func settleHostCopyVolume(k state.Key, volumeName string, guard func(*state.HomeState) error) error {
