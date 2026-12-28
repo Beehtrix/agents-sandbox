@@ -359,6 +359,12 @@ func ensureVMStageWithKeepAlive(
 		// gomutants:disable-next-line RETURN_ZERO reason="ensureVMStage returns a nil sandbox and the zero-value vm.VMBootConnected on every error (EnsureProjectVM returns both on error), so RETURN_ZERO of either is the identical value"
 		return sb, boot, nil, err
 	}
+	// A switch-off run can settle the marker between this run's early clear and
+	// its VM lock acquisition; re-clear it before setup copies host config.
+	if err = markHostCopy(session.key, skipVM, opts); err != nil {
+		// gomutants:disable-next-line RETURN_ZERO reason="PrepareSandbox aborts this stage and returns nil with the error, so it discards sb and boot"
+		return sb, boot, nil, err
+	}
 	clearAdoptedPendingImage(session.key, imageInfo, boot, skipVM, ui)
 	var stop func() error
 	if sb != nil {

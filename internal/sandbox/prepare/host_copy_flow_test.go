@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,6 +22,7 @@ import (
 	"github.com/inoio/agents-sandbox/internal/sandbox/options"
 	"github.com/inoio/agents-sandbox/internal/sandbox/state"
 	"github.com/inoio/agents-sandbox/internal/sandbox/vm"
+	"github.com/inoio/agents-sandbox/internal/sandbox/volume"
 	"github.com/inoio/agents-sandbox/internal/termio/termiotest"
 )
 
@@ -193,6 +195,75 @@ func TestPrepareSandboxReplacesTheStoppedVMOfAConfirmedSwitchOff(t *testing.T) {
 	assert.True(t, stopped.DidRemove())
 	assert.False(t, stopped.DidDestroy(), "the run still planned with the removed VM")
 	assert.NotEqual(t, "home-vol", sess.HomeVolume)
+}
+
+func TestOptInRunRearmsHostCopyAfterAConcurrentDecline(t *testing.T) {
+	configpathstest.WithMockConfigPaths(t)
+	installPrepareSandboxDockerMock(t)
+	mock := installPrepareSandboxMSBMock(t)
+	key := state.Key{Slug: git.MustCheckoutSlug(), Agent: "opencode2"}
+	require.NoError(t, seedHomeState(key, state.HomeState{
+		HomeVolume: "home-vol", ImageDigest: "sha256:abc123", AgentVersion: "1.0.0",
+		AgentSource: state.AgentSourceTool, HostCopySettledVolume: "home-vol",
+	}))
+
+	offUI := termiotest.NewTestMock(t)
+	offUI.IsInteractiveResult = true
+	mock.EnsureInstalledFn = func(ctx context.Context) error {
+		replaced, err := volume.OfferHomeWithoutHostCopy(
+			ctx, docker.Get(), key, image.ImageInfo{Digest: "sha256:abc123"}, &offUI,
+		)
+		require.NoError(t, err)
+		require.False(t, replaced)
+		return nil
+	}
+	provision := true
+	ui := termiotest.NewTestMock(t)
+	markerAtStartup := ""
+	originalStartStartupKeepAlive := startStartupKeepAlive
+	startStartupKeepAlive = func(_ context.Context, _ msb.SandboxActivity, _ time.Duration) (func() error, error) {
+		recorded, err := state.ReadState(key)
+		require.NoError(t, err)
+		markerAtStartup = recorded.HostCopySettledVolume
+		return func() error { return nil }, nil
+	}
+	t.Cleanup(func() { startStartupKeepAlive = originalStartStartupKeepAlive })
+
+	sess, err := PrepareSandbox(context.Background(),
+		sandboxRunOptions(t, options.RunOptions{Agent: "opencode2", ProvisionHostConfig: &provision}), false, &ui)
+	require.NoError(t, err)
+	defer sess.Cleanup()
+	assert.Len(t, offUI.ConfirmCalls, 1, "the concurrent run must be able to decline before VM creation")
+	assert.Empty(t, markerAtStartup, "the host-copy marker must be re-cleared before setup starts")
+
+	recorded, err := state.ReadState(key)
+	require.NoError(t, err)
+	assert.Empty(t, recorded.HostCopySettledVolume, "the opt-in run must leave the copied volume unsettled")
+}
+
+func TestOptInRunStopsIfItCannotRearmHostCopyAfterVMEnsure(t *testing.T) {
+	configpathstest.WithMockConfigPaths(t)
+	installPrepareSandboxDockerMock(t)
+	mock := installPrepareSandboxMSBMock(t)
+	key := state.Key{Slug: git.MustCheckoutSlug(), Agent: "opencode2"}
+	require.NoError(t, seedHomeState(key, state.HomeState{
+		HomeVolume: "home-vol", ImageDigest: "sha256:abc123", AgentVersion: "1.0.0",
+		AgentSource: state.AgentSourceTool, HostCopySettledVolume: "home-vol",
+	}))
+	mock.CreateSandboxFn = func(context.Context, string, msb.SandboxSpec) (msb.Sandbox, error) {
+		err := os.WriteFile(filepath.Join(state.KeyDir(key), "state.yaml"), []byte("{ corrupt: ["), 0o600)
+		require.NoError(t, err)
+		return mock.CreatedSandbox, nil
+	}
+	provision := true
+	ui := termiotest.NewTestMock(t)
+
+	sess, err := PrepareSandbox(context.Background(),
+		sandboxRunOptions(t, options.RunOptions{Agent: "opencode2", ProvisionHostConfig: &provision}), false, &ui)
+
+	require.Nil(t, sess)
+	require.ErrorIs(t, err, state.ErrStateUnparsable)
+	require.ErrorContains(t, err, "host copy")
 }
 
 func TestMarkHostCopy(t *testing.T) {

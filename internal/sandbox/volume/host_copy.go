@@ -54,7 +54,8 @@ func OfferHomeWithoutHostCopy(
 		return false, nil
 	}
 	ui.Warnf("provision-host-config is off, but home volume %q may hold a copy of your host's config from "+
-		"before, credentials included. Nothing is removed from it.", old)
+		"before, credentials included. Setup does not wipe the volume: it reconciles the agent's main config and "+
+		"removes sibling config-family files.", old)
 	resetCommand := fmt.Sprintf("agents-sandbox volume reset --agent %s", k.Agent)
 	if asked.Learn != nil {
 		ui.Warnf("It has an unreviewed learning session: review it with `agents-sandbox config learn`, "+
@@ -86,7 +87,10 @@ func OfferHomeWithoutHostCopy(
 		return false, err
 	}
 	ui.DiscardTypeAhead()
-	replace, err := ui.Confirm("Start with a new home volume?", false)
+	replace, err := ui.Confirm(
+		"Start with a new home volume? A stopped project VM, if present, will be removed with anything installed in it.",
+		false,
+	)
 	if err != nil {
 		return false, fmt.Errorf("confirm the home volume change: %w", err)
 	}
@@ -180,6 +184,12 @@ func removeProjectVMs(ctx context.Context, k state.Key) error {
 }
 
 func settleHostCopyVolume(k state.Key, volumeName string, guard func(*state.HomeState) error) error {
+	release, err := state.LockProjectVMForDestroy(k, k.Slug, false, false)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
+	}
+	defer release()
+
 	if err := state.WithHomeState(k, func(cur *state.HomeState, _ bool) (bool, error) {
 		if err := guard(cur); err != nil {
 			// gomutants:disable-next-line RETURN_TRUE reason="WithHomeState writes nothing when fn returns an error"

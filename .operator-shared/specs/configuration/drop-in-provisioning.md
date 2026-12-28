@@ -31,9 +31,9 @@ a theme, a plugin — is never a managed file.
 
 ## Switching the copy off
 
-With `provision-host-config` off, nothing is taken back out of an existing home volume: the launcher keeps no record of
-copied files and removes none. Only the main config's reconciliation (`main-config-ownership.md`) still applies to what
-the copy wrote there, and `ConfigFiles.Remove` holds only the siblings of the main config. Instead, `run` and `shell`
+With `provision-host-config` off, setup does not wipe an existing home volume. It still reconciles the main config
+(`main-config-ownership.md`) and removes other files in its config-file family (`ConfigFiles.Remove`); copied files
+outside that family may remain because the launcher keeps no inventory of the full host copy. Instead, `run` and `shell`
 offer a home volume that never had the copy (`volume.OfferHomeWithoutHostCopy`, at the end of `ensure-image`, never
 under `--dry-run-vm`):
 
@@ -43,19 +43,22 @@ under `--dry-run-vm`):
   value, including a volume from before this field, a recovered one, a `volume edit` result, and a migration from a
   named other volume, may hold host credentials. The field names a volume, so any replacement it does not know about
   reads as unsettled.
-- A run with the switch on clears it at the start of `ensure-vm`, after any image-change home action and before
-  provisioning writes (`volume.ForgetHostCopyAnswer`), and fails when it cannot.
+- A run with the switch on clears it at the start of `ensure-vm`, after any image-change home action and before VM
+  startup, then clears it again when VM ensure succeeds and before setup writes config (`volume.ForgetHostCopyAnswer`).
+  The first clear fails before VM startup when it cannot be written; the second prevents a concurrent switch-off decline
+  during VM startup from settling the volume before this run copies host config.
 - The question is asked only while no VM of the project is active; a stopped VM has no clients. A running VM, one whose
   status cannot be read, a missing operator (`IsInteractive`, so `--yes` does not answer), and a learning session in the
   state, which a reset would discard, leave a warning, and nothing is recorded.
 - A yes replaces the volume as `volume reset` does, under the project-VM lock, removes the project's stopped VMs, which
   mount the old volume, and keeps that volume; removing it is left to `volume remove` and `volume prune`. The run plans
-  as for a project without a VM. The default is no, and type-ahead is discarded before the question.
-- Either answer is written only if one check holds under the state lock: the recorded volume is the one asked about,
-  no VM is active, no learning session is pending, and `HostCopySettledVolume` still holds the open-question mark
-  (`asked:<volume>`) written before the question, which a host copy or another answer overwrites. A yes removes the
-  stopped VMs inside that check, before recording the new volume. Otherwise, and when a removal fails or another launch
-  holds the project-VM lock, the launcher warns and records nothing.
+  as for a project without a VM. The question says a stopped project VM, if present, will be removed. The default is no,
+  and type-ahead is discarded before the question.
+- Either answer first takes the project-VM lock without waiting, then is written only if one check holds under the state
+  lock: the recorded volume is the one asked about, no VM is active, no learning session is pending, and
+  `HostCopySettledVolume` still holds the open-question mark (`asked:<volume>`) written before the question, which a host
+  copy or another answer overwrites. A yes removes the stopped VMs inside that check, before recording the new volume.
+  Otherwise, and when the project-VM lock is busy or a removal fails, the launcher warns and records nothing.
 
 ## Retired drop-in copies
 

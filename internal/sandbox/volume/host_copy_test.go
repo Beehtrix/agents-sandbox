@@ -155,6 +155,10 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 		got := homeState(t)
 		assert.Equal(t, hostCopyOldVolume, got.HomeVolume)
 		assert.Equal(t, hostCopyOldVolume, got.HostCopySettledVolume)
+		warnings := strings.Join(run.ui.WarnCalls, "\n")
+		assert.Contains(t, warnings, "reconciles the agent's main config")
+		assert.Contains(t, warnings, "removes sibling config-family files")
+		assert.NotContains(t, warnings, "Nothing is removed from it")
 	})
 
 	t.Run("confirming starts a new volume and keeps the old one", func(t *testing.T) {
@@ -238,19 +242,25 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 		require.NoError(t, run.err)
 		assert.True(t, run.replaced)
 		assert.True(t, stopped.DidRemove())
+		require.Len(t, run.ui.ConfirmCalls, 1)
+		assert.Contains(t, run.ui.ConfirmCalls[0], "stopped project VM")
+		assert.Contains(t, run.ui.ConfirmCalls[0], "removed")
+		assert.Contains(t, run.ui.ConfirmCalls[0], "anything installed in it")
 	})
 
-	t.Run("a VM that is already gone does not stop the replacement", func(t *testing.T) {
+	t.Run("a missing VM does not stop removal of later VMs", func(t *testing.T) {
 		gone := hostCopyVM(msb.SandboxStatusStopped)
 		gone.RemoveErr = &msbSdk.Error{Kind: msbSdk.ErrSandboxNotFound}
+		later := hostCopyVM(msb.SandboxStatusStopped)
 
 		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
-			run.mock.Sandboxes = []msb.SandboxHandle{gone}
+			run.mock.Sandboxes = []msb.SandboxHandle{gone, later}
 			answers(true)(run)
 		})
 
 		require.NoError(t, run.err)
 		assert.True(t, run.replaced)
+		assert.True(t, later.DidRemove(), "a missing VM skipped a later stopped VM")
 	})
 
 	t.Run("a failed removal names VMs already removed and says no new volume was recorded", func(t *testing.T) {
@@ -386,13 +396,38 @@ func TestDroppedHostCopyAnswersKeepTheirCause(t *testing.T) {
 	stuck := hostCopyVM(msb.SandboxStatusStopped)
 	stuck.RemoveErr = busy
 	mock.ListSandboxesErr, mock.Sandboxes = nil, []msb.SandboxHandle{stuck}
-	require.ErrorIs(t, removeProjectVMs(context.Background(), hostCopyKey), busy)
+	err := removeProjectVMs(context.Background(), hostCopyKey)
+	require.ErrorIs(t, err, busy)
+	require.NotContains(t, err.Error(), "removed stopped VM(s)")
+
+	removed := hostCopyVM(msb.SandboxStatusStopped)
+	failed := hostCopyVM(msb.SandboxStatusStopped)
+	failed.RemoveErr = busy
+	mock.Sandboxes = []msb.SandboxHandle{removed, failed}
+	err = removeProjectVMs(context.Background(), hostCopyKey)
+	require.ErrorIs(t, err, errHostCopyAnswerDropped)
+	require.ErrorIs(t, err, busy)
+	require.True(t, removed.DidRemove())
+	require.False(t, failed.DidRemove())
 
 	require.NoError(t, os.MkdirAll(filepath.Dir(state.ProjectVMLockDir(hostCopyKey)), 0o755))
 	require.NoError(t, os.WriteFile(state.ProjectVMLockDir(hostCopyKey), nil, 0o600))
-	err := replaceHome(context.Background(), docker.Get(), hostCopyKey, image.ImageInfo{}, nil, nil)
+	err = replaceHome(context.Background(), docker.Get(), hostCopyKey, image.ImageInfo{}, nil, nil)
 	require.ErrorIs(t, err, errHostCopyAnswerDropped)
 	require.ErrorIs(t, err, syscall.ENOTDIR)
+	err = settleHostCopyVolume(hostCopyKey, hostCopyOldVolume, nil)
+	require.ErrorIs(t, err, errHostCopyAnswerDropped)
+	require.ErrorIs(t, err, syscall.ENOTDIR)
+}
+
+func TestSettleHostCopyVolumePreservesTheStateWriteCause(t *testing.T) {
+	setupVolumeOpsFixtures(t)
+	corruptHostCopyState(t)
+
+	err := settleHostCopyVolume(hostCopyKey, hostCopyOldVolume, func(*state.HomeState) error { return nil })
+
+	require.ErrorContains(t, err, "keep the home volume")
+	require.ErrorIs(t, err, state.ErrStateUnparsable)
 }
 
 func changeHomeState(t *testing.T, change func(*state.HomeState)) {
@@ -422,6 +457,11 @@ func TestOfferHomeWithoutHostCopyDropsAnAnswerThatWentStale(t *testing.T) {
 		},
 		"a VM started": func(_ *testing.T, run *hostCopyRun) {
 			run.mock.Sandboxes = []msb.SandboxHandle{hostCopyVM(msb.SandboxStatusRunning)}
+		},
+		"another launch took the project-VM lock": func(t *testing.T, _ *hostCopyRun) {
+			release, err := state.AcquireProjectVMLock(hostCopyKey)
+			require.NoError(t, err)
+			t.Cleanup(release)
 		},
 	}
 	for name, change := range meanwhile {
