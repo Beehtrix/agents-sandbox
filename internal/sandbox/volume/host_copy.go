@@ -122,7 +122,7 @@ func OfferHomeWithoutHostCopy(
 	case replace:
 		result.Replaced = true
 		ui.Infof("Keeping the old volume %q. `agents-sandbox volume remove %s` or `agents-sandbox volume prune` "+
-			"removes it.", old, old)
+			"removes it, with its sessions, logins and changes made in the sandbox.", old, old)
 	default:
 		ui.Infof("Keeping home volume %q. `%s` starts a new one later.", old, resetCommand)
 	}
