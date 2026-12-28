@@ -31,13 +31,21 @@ const (
 // expectedVolume, since the caller's msb I/O ran without the lock: if another
 // writer changed home_volume in the meantime, it aborts rather than clobber it.
 //
+// guard, if set, sees the current state first and can refuse the write.
+//
 // clearRecoveredMarker drops a pending legacy recovery marker when the
 // operation replaced the volume that marker recorded; leaving it set would make
 // the next home resolution recover the old volume and undo the operation.
 func commitNewHomeVolume(
 	k state.Key, expectedVolume, newVolume, digest string, clearRecoveredMarker bool, origin volumeOrigin,
+	guard func(*state.HomeState) error,
 ) error {
 	return state.WithHomeState(k, func(cur *state.HomeState, _ bool) (bool, error) {
+		if guard != nil {
+			if err := guard(cur); err != nil {
+				return false, err
+			}
+		}
 		if cur.HomeVolume != expectedVolume {
 			return false, fmt.Errorf(
 				"home volume changed concurrently (want %q, have %q)",

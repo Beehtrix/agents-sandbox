@@ -1,12 +1,17 @@
 package journeys
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
+	"github.com/inoio/agents-sandbox/internal/git"
+	"github.com/inoio/agents-sandbox/internal/sandbox/state"
+	"github.com/inoio/agents-sandbox/internal/sandbox/vm"
 	"github.com/inoio/agents-sandbox/test/msb/driver"
 )
 
@@ -17,17 +22,15 @@ const (
 	switchOffMadePath   = "made-in-sandbox"
 )
 
-// The questions the launcher asks before it replaces and removes a home volume.
-const (
-	newHomeVolumeQuestion = "Start with a new home volume?"
-	removeVolumeQuestion  = "Also remove the old volume"
-)
+// newHomeVolumeQuestion is what the launcher asks before it replaces a home
+// volume.
+const newHomeVolumeQuestion = "Start with a new home volume?"
 
 // hostCopySwitchOffJourney switches the host copy off for a volume that had it:
-// the launcher asks twice, and the run continues on a new volume in a recreated
-// VM with the old volume removed. It runs on opencode2 as the suite's harness
+// with the project VM removed, the launcher asks, and the run continues on a new
+// volume with the old one kept. It runs on opencode2 as the suite's harness
 // driver; the question is harness-independent. It needs its own project, since
-// it removes the home volume.
+// it replaces the home volume.
 var hostCopySwitchOffJourney = Journey{
 	Name:      "host-copy-switch-off",
 	Harnesses: []string{opencode2AgentName},
@@ -41,6 +44,7 @@ var hostCopySwitchOffJourney = Journey{
 		And(StepConfigureLauncher()),
 		When(stepWorkOnCopiedHome()),
 		And(StepStopVM()),
+		And(stepRemoveVM()),
 		And(stepSwitchHostCopyOff()),
 		Then(stepReplaceHomeVolume()),
 	},
@@ -61,6 +65,27 @@ func stepWorkOnCopiedHome() Step {
 		}
 		if code != 0 {
 			return fmt.Errorf("the sandbox does not hold the copy (exit %d):\n%s", code, ses.OutputTail())
+		}
+		return nil
+	}}
+}
+
+// stepRemoveVM removes the stopped project VM: while one exists the launcher
+// only warns.
+func stepRemoveVM() Step {
+	return Step{Name: "the user removes the project VM", Run: func(c *Context) error {
+		identity, err := git.ResolveIdentity(c.ProjectDir())
+		if err != nil {
+			return fmt.Errorf("resolve the project identity: %w", err)
+		}
+		name := vm.ProjectVMName(state.Key{Slug: identity.CheckoutSlug, Agent: c.Agent})
+		ctx, cancel := context.WithTimeout(context.Background(), scaled(vmStopTimeout))
+		defer cancel()
+		remove := exec.CommandContext(ctx, c.Binary, "sandbox", "remove", "--yes", name)
+		//testenv:allow the journey launcher runs under the host environment it isolates from
+		remove.Env = driver.IsolatedEnv(c.Root, c.Home, os.Environ())
+		if out, err := remove.CombinedOutput(); err != nil {
+			return fmt.Errorf("agents-sandbox sandbox remove %s: %w\n%s", name, err, out)
 		}
 		return nil
 	}}
@@ -97,16 +122,14 @@ func switchHostCopyOff(home string) error {
 
 func stepReplaceHomeVolume() Step {
 	return Step{
-		Name: "the user confirms a new home volume and the removal of the old one",
+		Name: "the user confirms a new home volume, and the old one is kept",
 		Run: func(c *Context) error {
 			launchClient(c, []string{"shell"}, nil)
-			for _, question := range []string{newHomeVolumeQuestion, removeVolumeQuestion} {
-				if err := c.Session.WaitForMarker(question, scaled(shellPromptTimeout)); err != nil {
-					return fmt.Errorf("the launcher did not ask %q: %w", question, err)
-				}
-				if err := writeLine(c, "y"); err != nil {
-					return fmt.Errorf("answer %q: %w", question, err)
-				}
+			if err := c.Session.WaitForMarker(newHomeVolumeQuestion, scaled(shellPromptTimeout)); err != nil {
+				return fmt.Errorf("the launcher did not ask %q: %w", newHomeVolumeQuestion, err)
+			}
+			if err := writeLine(c, "y"); err != nil {
+				return fmt.Errorf("answer %q: %w", newHomeVolumeQuestion, err)
 			}
 			if err := waitForShellPrompt(c.Session); err != nil {
 				return err
@@ -123,8 +146,8 @@ func stepReplaceHomeVolume() Step {
 					c.Session.OutputTail(),
 				)
 			}
-			if !strings.Contains(driver.StripANSI(c.Session.Output()), "removed old volume") {
-				return fmt.Errorf("the old volume was not removed:\n%s", c.Session.OutputTail())
+			if !strings.Contains(driver.StripANSI(c.Session.Output()), "Keeping the old volume") {
+				return fmt.Errorf("the launcher did not say the old volume is kept:\n%s", c.Session.OutputTail())
 			}
 			return nil
 		},

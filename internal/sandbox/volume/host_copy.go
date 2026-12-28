@@ -20,13 +20,21 @@ type HostCopyUI interface {
 	DiscardTypeAhead()
 }
 
+// openQuestionPrefix marks HostCopySettledVolume while the question is open. A
+// host copy or another answer overwrites the mark, so finding it again shows
+// that neither happened in between.
+const openQuestionPrefix = "asked:"
+
+// errHostCopyAnswerStale reports that the project changed between the host-copy
+// question and the write of its answer.
+var errHostCopyAnswerStale = errors.New("the project changed while the question was open")
+
 // OfferHomeWithoutHostCopy is for a run with provision-host-config off. On a
 // home volume that may hold an earlier host copy it offers a new one, as volume
-// reset does, and reports whether it replaced the volume. The old volume is
-// removed only on a second confirmation, and only if no project records it
-// afterwards. Without an operator (which includes
-// --yes), while the VM is not safely inactive, and with an unreviewed learning
-// session, it only warns. A declined volume is not asked about again.
+// reset does, keeping the old one, and reports whether it replaced the volume.
+// Without an operator (which includes --yes), with a project VM, and with an
+// unreviewed learning session, it only warns. A declined volume is not asked
+// about again.
 func OfferHomeWithoutHostCopy(
 	ctx context.Context,
 	dclient docker.Client,
@@ -34,21 +42,21 @@ func OfferHomeWithoutHostCopy(
 	info image.ImageInfo,
 	ui HostCopyUI,
 ) (bool, error) {
-	st, err := state.ReadState(k)
+	asked, err := state.ReadState(k)
 	if errors.Is(err, state.ErrStateNotFound) {
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("read state: %w", err)
 	}
-	old := st.HomeVolume
-	if old == "" || old == st.HostCopySettledVolume {
+	old := asked.HomeVolume
+	if old == "" || old == asked.HostCopySettledVolume {
 		return false, nil
 	}
 	ui.Warnf("provision-host-config is off, but home volume %q may hold a copy of your host's config from "+
 		"before, credentials included. Nothing is removed from it.", old)
 	resetCommand := fmt.Sprintf("agents-sandbox volume reset --agent %s", k.Agent)
-	if st.Learn != nil {
+	if asked.Learn != nil {
 		ui.Warnf("It has an unreviewed learning session: review it with `agents-sandbox config learn`, "+
 			"then start a new home volume with `%s`.", resetCommand)
 		return false, nil
@@ -60,49 +68,71 @@ func OfferHomeWithoutHostCopy(
 	}
 
 	ui.Infof("A new home volume starts from the image alone, without the copied settings and logins.")
-	replace, err := confirmAfterTypeAhead(ui, "Start with a new home volume?")
-	if err != nil {
+	pending := openQuestionPrefix + old
+	if err = recordHostCopyAnswer(k, pending); err != nil {
 		return false, err
 	}
-	if !replace {
+	ui.DiscardTypeAhead()
+	replace, err := ui.Confirm("Start with a new home volume?", false)
+	if err != nil {
+		return false, fmt.Errorf("confirm the home volume change: %w", err)
+	}
+	stillAsAsked := func(cur *state.HomeState) error {
+		if cur.HomeVolume != old || cur.HostCopySettledVolume != pending || cur.Learn != nil {
+			return errHostCopyAnswerStale
+		}
+		return requireNoProjectVM(ctx, k)
+	}
+	if replace {
+		err = resetHome(ctx, dclient, k, "", info, false, false, stillAsAsked, ui)
+	} else {
+		err = settleHostCopyVolume(k, old, stillAsAsked)
+	}
+	switch {
+	case errors.Is(err, errHostCopyAnswerStale):
+		ui.Warnf("Your answer was not applied: %v. Nothing was changed; run again to be asked.", err)
+		return false, nil
+	case err != nil:
+		return false, err
+	case replace:
+		ui.Infof("Keeping the old volume %q. `agents-sandbox volume remove %s` or `agents-sandbox volume prune` "+
+			"removes it.", old, old)
+	default:
 		ui.Infof("Keeping home volume %q. `%s` starts a new one later.", old, resetCommand)
-		return false, recordHostCopyAnswer(k, old)
 	}
-	removeOld, err := confirmAfterTypeAhead(ui, fmt.Sprintf("Also remove the old volume %q? Its sessions, "+
-		"logins and changes made in the sandbox are deleted for good.", old))
-	if err != nil {
-		return false, err
-	}
-	if err = CmdReset(ctx, dclient, k, "", info, false, false, ui); err != nil {
-		return false, err
-	}
-	if removeOld {
-		removeUnownedVolume(ctx, old, ui)
-	}
-	return true, nil
+	return replace, nil
 }
 
-// removeUnownedVolume removes the named volume unless a project still records
-// it. A failure only warns: the run already has its new home volume.
-func removeUnownedVolume(ctx context.Context, name string, ui HostCopyUI) {
-	ownership, err := LoadVolumeOwnership()
-	if err == nil {
-		err = refuseOwnedVolumes([]string{name}, ownership)
-	}
-	if err == nil {
-		err = msb.Get().RemoveVolume(ctx, name)
-	}
-	if err != nil {
-		ui.Warnf("keeping the old volume %q: %v", name, err)
-		return
-	}
-	ui.Infof("removed old volume %q", name)
-}
-
-// canReplaceHome reports whether an operator can be asked and no VM may be
-// using the home volume. A VM whose state cannot be read counts as using it.
+// canReplaceHome reports whether an operator can be asked and the project has no
+// VM.
 func canReplaceHome(ctx context.Context, k state.Key, ui HostCopyUI) bool {
-	return ui.IsInteractive() && checkForActiveVMs(ctx, msb.Get(), k) == nil
+	return ui.IsInteractive() && requireNoProjectVM(ctx, k) == nil
+}
+
+// requireNoProjectVM reports a stale answer when the project has a VM in any
+// state, which mounts the home volume it was created with.
+func requireNoProjectVM(ctx context.Context, k state.Key) error {
+	sandboxes, err := projectSandboxes(ctx, msb.Get(), k)
+	if err != nil {
+		return err
+	}
+	if len(sandboxes) > 0 {
+		return fmt.Errorf("%w: it has a VM now", errHostCopyAnswerStale)
+	}
+	return nil
+}
+
+func settleHostCopyVolume(k state.Key, volumeName string, guard func(*state.HomeState) error) error {
+	if err := state.WithHomeState(k, func(cur *state.HomeState, _ bool) (bool, error) {
+		if err := guard(cur); err != nil {
+			return false, err
+		}
+		cur.HostCopySettledVolume = volumeName
+		return true, nil
+	}); err != nil {
+		return fmt.Errorf("keep the home volume: %w", err)
+	}
+	return nil
 }
 
 // ForgetHostCopyAnswer marks the project's home volume as one that may hold a
@@ -123,13 +153,4 @@ func recordHostCopyAnswer(k state.Key, settledVolume string) error {
 		return fmt.Errorf("record the host copy of the home volume: %w", err)
 	}
 	return nil
-}
-
-func confirmAfterTypeAhead(ui HostCopyUI, prompt string) (bool, error) {
-	ui.DiscardTypeAhead()
-	confirmed, err := ui.Confirm(prompt, false)
-	if err != nil {
-		err = fmt.Errorf("confirm the home volume change: %w", err)
-	}
-	return confirmed, err
 }

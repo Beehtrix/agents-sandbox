@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -24,19 +25,13 @@ import (
 
 // prepareWithoutHostCopy prepares a project whose recorded home volume may hold
 // a host copy, with the copy switched off and every question confirmed.
-func prepareWithoutHostCopy(
-	t *testing.T, onRemove func(state.Key), confirmErr error,
-) (*Session, state.Key, error) {
+func prepareWithoutHostCopy(t *testing.T, confirmErr error) (*Session, state.Key, error) {
 	t.Helper()
 	configpathstest.WithMockConfigPaths(t)
 	installPrepareSandboxDockerMock(t)
-	mock := installPrepareSandboxMSBMock(t)
+	installPrepareSandboxMSBMock(t)
 	key := state.Key{Slug: git.MustCheckoutSlug(), Agent: "opencode2"}
 	seedMatchingHomeState(t, key)
-	mock.RemoveVolumeFn = func(context.Context, string) error {
-		onRemove(key)
-		return nil
-	}
 	provision := false
 	ui := termiotest.NewTestMock(t)
 	ui.HasTerminalResult, ui.IsInteractiveResult, ui.ConfirmResult = true, true, true
@@ -48,7 +43,7 @@ func prepareWithoutHostCopy(
 }
 
 func TestPrepareSandboxMountsTheNewHomeVolumeOfAConfirmedSwitchOff(t *testing.T) {
-	sess, key, err := prepareWithoutHostCopy(t, func(state.Key) {}, nil)
+	sess, key, err := prepareWithoutHostCopy(t, nil)
 
 	require.NoError(t, err)
 	defer sess.Cleanup()
@@ -58,17 +53,40 @@ func TestPrepareSandboxMountsTheNewHomeVolumeOfAConfirmedSwitchOff(t *testing.T)
 	assert.Equal(t, recorded.HomeVolume, sess.HomeVolume)
 }
 
-func TestPrepareSandboxReportsAnUnreadableStateAfterTheReplacement(t *testing.T) {
-	_, _, err := prepareWithoutHostCopy(t, func(key state.Key) {
-		require.NoError(t, os.WriteFile(filepath.Join(state.KeyDir(key), "state.yaml"), []byte("{ corrupt: ["), 0o600))
-	}, nil)
+// corruptingUI damages the key's state once the replacement is reported.
+type corruptingUI struct {
+	*termiotest.Mock
+
+	t   *testing.T
+	key state.Key
+}
+
+func (u corruptingUI) Infof(format string, args ...any) {
+	if strings.HasPrefix(format, "Keeping the old volume") {
+		require.NoError(u.t, os.WriteFile(filepath.Join(state.KeyDir(u.key), "state.yaml"),
+			[]byte("{ corrupt: ["), 0o600))
+	}
+	u.Mock.Infof(format, args...)
+}
+
+func TestSettleHostCopyReportsAnUnreadableStateAfterTheReplacement(t *testing.T) {
+	configpathstest.WithMockConfigPaths(t)
+	installPrepareSandboxDockerMock(t)
+	installPrepareSandboxMSBMock(t)
+	key := state.Key{Slug: git.MustCheckoutSlug(), Agent: "opencode2"}
+	seedMatchingHomeState(t, key)
+	ui := termiotest.NewTestMock(t)
+	ui.HasTerminalResult, ui.IsInteractiveResult, ui.ConfirmResult = true, true, true
+
+	err := settleHostCopy(context.Background(), docker.Get(), key, image.ImageInfo{Digest: "sha256:abc123"},
+		&preparedHome{}, corruptingUI{Mock: &ui, t: t, key: key})
 
 	require.ErrorContains(t, err, "read the new home volume")
 	require.ErrorIs(t, err, state.ErrStateUnparsable)
 }
 
 func TestPrepareSandboxStopsWhenTheHomeVolumeQuestionFails(t *testing.T) {
-	_, _, err := prepareWithoutHostCopy(t, func(state.Key) {}, errors.New("eof"))
+	_, _, err := prepareWithoutHostCopy(t, errors.New("eof"))
 
 	require.ErrorContains(t, err, "eof")
 }
@@ -139,9 +157,7 @@ func TestSettleHostCopyKeepsTheHomeItDidNotReplace(t *testing.T) {
 
 // prepareOverStoppedVM prepares a project whose stopped VM still exists, with
 // every question confirmed.
-func prepareOverStoppedVM(
-	t *testing.T, recordedDigest string, breakVM func(*msbtest.MockSandboxHandle), opts options.RunOptions,
-) (*msbtest.MockSandboxHandle, state.Key, *Session) {
+func prepareOverStoppedVM(t *testing.T, opts options.RunOptions) (state.Key, *Session, *termiotest.Mock) {
 	t.Helper()
 	configpathstest.WithMockConfigPaths(t)
 	installPrepareSandboxDockerMock(t)
@@ -150,12 +166,10 @@ func prepareOverStoppedVM(
 	mock.CreatedSandbox = connectSb
 	handle, err := mock.GetSandbox(context.Background(), vm.ProjectVMName(key))
 	require.NoError(t, err)
-	stopped, ok := handle.(*msbtest.MockSandboxHandle)
-	require.True(t, ok)
-	breakVM(stopped)
+	mock.Sandboxes = []msb.SandboxHandle{handle}
 	msbtest.WithMsbMock(t, mock)
 	require.NoError(t, seedHomeState(key, state.HomeState{
-		HomeVolume: "home-vol", ImageDigest: recordedDigest,
+		HomeVolume: "home-vol", ImageDigest: "sha256:abc123",
 		AgentVersion: "1.0.0", AgentSource: state.AgentSourceTool,
 	}))
 	ui := termiotest.NewTestMock(t)
@@ -164,29 +178,16 @@ func prepareOverStoppedVM(
 	sess, err := PrepareSandbox(context.Background(), sandboxRunOptions(t, opts), false, &ui)
 	require.NoError(t, err)
 	t.Cleanup(sess.Cleanup)
-	return stopped, key, sess
+	return key, sess, &ui
 }
 
-func TestPrepareSandboxLeavesAResetHomeUnsettledWhenItCopiesIntoIt(t *testing.T) {
-	provision := true
-	_, key, sess := prepareOverStoppedVM(t, "sha256:old",
-		func(h *msbtest.MockSandboxHandle) { h.ConfigErr = errors.New("unreadable config") },
-		options.RunOptions{ProvisionHostConfig: &provision, HomeVolumeOnImageChange: "reset"})
-
-	recorded, err := state.ReadState(key)
-	require.NoError(t, err)
-	require.NotEqual(t, "home-vol", sess.HomeVolume, "the image change did not reset the home")
-	assert.Empty(t, recorded.HostCopySettledVolume)
-}
-
-func TestPrepareSandboxRecreatesAVMWhoseReplacedHomeCannotBeRead(t *testing.T) {
+func TestPrepareSandboxKeepsTheHomeOfAProjectWithAVM(t *testing.T) {
 	provision := false
-	stopped, _, sess := prepareOverStoppedVM(t, "sha256:abc123",
-		func(h *msbtest.MockSandboxHandle) { h.MountsErr = errors.New("unreadable mounts") },
-		options.RunOptions{ProvisionHostConfig: &provision})
 
-	assert.True(t, stopped.DidDestroy(), "the VM with the old home was kept")
-	assert.NotEqual(t, "home-vol", sess.HomeVolume)
+	_, sess, ui := prepareOverStoppedVM(t, options.RunOptions{ProvisionHostConfig: &provision})
+
+	assert.Equal(t, "home-vol", sess.HomeVolume)
+	assert.NotContains(t, ui.ConfirmCalls, "Start with a new home volume?")
 }
 
 func TestMarkHostCopy(t *testing.T) {

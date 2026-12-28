@@ -319,18 +319,19 @@ Turning provisioning off removes no copied file from an existing home volume, be
 what it copied. Instead, `run` and `shell` offer a new home volume when the recorded one may hold a copy. That is every
 volume a run with provisioning on used, and every volume created by an earlier agents-sandbox version.
 
-- The first question starts a new home volume, as [`volume reset`]({% link commands.md %}) does. It holds nothing from
-  the old one: no copied settings, no sessions, no logins, and no changes made in the sandbox. Import what you want to
-  keep from the host first, or afterwards with `agents-sandbox run --setup`
-  ([experimental]({% link learn-your-setup.md %})).
-- The second question removes the old volume, with its sessions, logins, and changes made in the sandbox. If you answer
-  no, the old volume stays until you remove it or `volume prune` reclaims it. It also stays if another project records
-  it.
-- If you decline the first question, the launcher does not ask about that volume again.
-  `agents-sandbox volume reset --rm` replaces it later.
+The launcher asks only while the project has no VM, since an existing VM keeps the volume it was created with. A new
+home volume, as [`volume reset`]({% link commands.md %}) creates it, holds nothing from the old one: no copied settings,
+no sessions, no logins, and no changes made in the sandbox. Import what you want to keep from the host first, or
+afterwards with `agents-sandbox run --setup` ([experimental]({% link learn-your-setup.md %})).
 
-`--yes` answers neither question. Without a terminal, with `--yes`, while the project VM runs, or while the volume has
-an unreviewed learning session, the launcher only warns and changes nothing.
+- The old volume is kept, with everything in it. `agents-sandbox volume remove <name>` or
+  `agents-sandbox volume prune` removes it.
+- If you decline, the launcher does not ask about that volume again. `agents-sandbox volume reset` replaces it later.
+
+With a project VM, without a terminal, with `--yes`, or while the volume has an unreviewed learning session, the
+launcher only warns and changes nothing. To replace the volume then, stop the VM and run
+`agents-sandbox volume reset`, or remove the VM with `agents-sandbox sandbox remove <name>` to be asked at the next
+start. An answer is also dropped with a warning if the project changed while the question was open.
 
 The agent's main config file is still [reconciled](#settings-the-agent-writes-itself) at each start, so keys the copy
 wrote there are retracted, and the other files of its config-file family are removed.

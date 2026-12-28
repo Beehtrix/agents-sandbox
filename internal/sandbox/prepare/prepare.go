@@ -720,7 +720,6 @@ func settleHostCopy(
 	}
 	home.homeVolume = replacement.HomeVolume
 	home.homeState = *replacement
-	home.replaced = true
 	return nil
 }
 
@@ -872,8 +871,6 @@ type preparedHome struct {
 	// home, committed after ensure-image settles the final run image instead of
 	// resolving the home volume a second time.
 	pendingHomePlan volume.HomeVolumePlan
-	// replaced is true when this run swapped the home volume to drop a host copy.
-	replaced bool
 }
 
 // ensureHomeForRun runs the ensure-home stage. It plans the home volume once:
@@ -924,7 +921,6 @@ func ensureHomeForRun(
 			freshState:        freshState,
 			pendingHomeCreate: true,
 			pendingHomePlan:   plan,
-			replaced:          false,
 		}, nil
 	}
 	volumes := volume.NewManager(dclient)
@@ -946,7 +942,6 @@ func ensureHomeForRun(
 		freshState:        freshState,
 		pendingHomeCreate: false,
 		pendingHomePlan:   volume.HomeVolumePlan{},
-		replaced:          false,
 	}, nil
 }
 
@@ -1022,7 +1017,6 @@ func ensureHomeStage(
 		freshState:        freshState,
 		pendingHomeCreate: false,
 		pendingHomePlan:   volume.HomeVolumePlan{},
-		replaced:          false,
 	}, nil
 }
 
@@ -1503,9 +1497,6 @@ func planReconfigForRun(
 		// gomutants:disable-next-line RETURN_ZERO reason="every caller discards the options when the error is non-nil, so zeroing opts is unobservable"
 		return reconfigPlan{}, opts, err
 	}
-	// A VM from before the replacement mounts the old home, which its mounts may
-	// not show.
-	plan.decision.Recreate = plan.decision.Recreate || home.replaced
 	opts.Recreate = plan.decision.Recreate
 	serveHostPort, err := resolveServeHostPort(opts, plan.decision.ServeHostPort)
 	if err != nil {

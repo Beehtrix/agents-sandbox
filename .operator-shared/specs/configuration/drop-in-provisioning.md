@@ -40,18 +40,23 @@ under `--dry-run-vm`):
 - `HomeState.HostCopySettledVolume` names the home volume that is not asked about. It is set when a volume is created
   from the image alone (fresh home, `volume reset`, the image-change reset), carried by a copy of a settled volume
   (`volume migrate` of the recorded volume, the image-change migrate), and set when the user declines. Every other
-  volume, including one from before this field, a recovered one, a `volume edit` result, and a migration from a named
-  other volume, may hold host credentials. The field names a volume, so any replacement it does not know about reads as
-  unsettled.
+  value, including a volume from before this field, a recovered one, a `volume edit` result, and a migration from a
+  named other volume, may hold host credentials. The field names a volume, so any replacement it does not know about
+  reads as unsettled.
 - A run with the switch on clears it at the start of `ensure-vm`, after any image-change home action and before
   provisioning writes (`volume.ForgetHostCopyAnswer`), and fails when it cannot.
-- The first confirmation replaces the volume through `volume.CmdReset`, and the run recreates an existing VM whatever
-  its mounts show. A second confirmation, naming the sessions, logins and in-sandbox changes, removes the volume it
-  named, unless a project still records it (the ownership check of `volume remove`). Both default to no, and type-ahead
-  is discarded before each.
-- The launcher only warns, and changes and records nothing, without an operator (`IsInteractive`, so `--yes` answers
-  neither question), while a VM of the project is not safely inactive or its state cannot be read, and while the state
-  holds a learning session, which a reset would discard.
+- The question is asked only while the project has no VM in any state: an existing VM keeps the volume it was created
+  with, and a kept VM must never run on a replaced one. Otherwise, without an operator (`IsInteractive`, so `--yes`
+  does not answer), and while the state holds a learning session, which a reset would discard, the launcher only warns
+  and records nothing.
+- A yes replaces the volume as `volume reset` does and keeps the old one; removing it is left to `volume remove` and
+  `volume prune`. The default is no, and type-ahead is discarded before the question.
+- Either answer is written only if one check holds under the state lock: the recorded volume is the one asked about,
+  no VM exists, no learning session is pending, and `HostCopySettledVolume` still holds the open-question mark
+  (`asked:<volume>`) written before the question, which a host copy or another answer overwrites. Otherwise the
+  launcher warns and changes nothing.
+- Two launches of one project running in parallel are not serialized: one can create a VM on the old volume after the
+  other's check passed.
 
 ## Retired drop-in copies
 

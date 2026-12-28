@@ -828,8 +828,9 @@ Scenario: host-copy-switch-off
   And the launcher is configured
   When the user works in a sandbox that holds the copy
   And the user stops the project VM
+  And the user removes the project VM
   And the user sets `provision-host-config: false`
-  Then the user confirms a new home volume and the removal of the old one
+  Then the user confirms a new home volume, and the old one is kept
 ```
 
 ## agent-config-merge

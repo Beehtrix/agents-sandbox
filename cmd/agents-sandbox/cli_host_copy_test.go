@@ -67,10 +67,10 @@ func operator(confirm bool) *termiotest.Mock {
 
 func TestRunWithTheHostCopyOffOffersANewHomeVolume(t *testing.T) {
 	for _, command := range []string{"run", "shell"} {
-		t.Run(command+" replaces and removes on both confirmations", func(t *testing.T) {
+		t.Run(command+" replaces the volume and keeps the old one", func(t *testing.T) {
 			launch := launchOnUnsettledHome(t, operator(true), command)
 
-			assert.Equal(t, []string{unsettledHomeVolume}, launch.removed)
+			assert.Empty(t, launch.removed)
 			got := launch.homeState(t)
 			assert.NotEqual(t, unsettledHomeVolume, got.HomeVolume)
 			assert.Equal(t, got.HomeVolume, got.HostCopySettledVolume)
@@ -85,7 +85,7 @@ func TestRunWithTheHostCopyOffOffersANewHomeVolume(t *testing.T) {
 		assert.Contains(t, strings.Join(launch.ui.WarnCalls, "\n"), "credentials")
 	})
 
-	t.Run("--yes answers neither question", func(t *testing.T) {
+	t.Run("--yes does not answer the question", func(t *testing.T) {
 		launch := launchOnUnsettledHome(t, operator(true), "run", "--yes")
 
 		assert.Empty(t, launch.removed)

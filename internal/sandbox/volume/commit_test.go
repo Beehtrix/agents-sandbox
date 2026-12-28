@@ -26,6 +26,7 @@ func TestCommitNewHomeVolumePreservesUnrelatedFields(t *testing.T) {
 			"sha256:new",
 			clearRecoveredMarker,
 			originUnknown,
+			nil,
 		); err != nil {
 			t.Fatalf("commitNewHomeVolume: %v", err)
 		}
@@ -48,7 +49,7 @@ func TestCommitNewHomeVolumeAbortsWhenHomeVolumeChanged(t *testing.T) {
 	prior := priorHomeStateWithFingerprints("other-vol")
 	seedHomeState(key, prior)
 
-	err := commitNewHomeVolume(key, "old-vol", "new-vol", "sha256:new", true, originUnknown)
+	err := commitNewHomeVolume(key, "old-vol", "new-vol", "sha256:new", true, originUnknown, nil)
 	if err == nil || !strings.Contains(err.Error(), "home volume changed concurrently") {
 		t.Fatalf("err = %v, want concurrent-change error", err)
 	}
@@ -88,7 +89,7 @@ func TestCommitNewHomeVolumeKeepsOnlyAReviewOfTheNewVolume(t *testing.T) {
 			HomeVolume: "old", Learn: &state.LearnSession{HomeVolume: reviewHome},
 		}))
 
-		require.NoError(t, commitNewHomeVolume(key, "old", "new", "sha256:new", false, originUnknown))
+		require.NoError(t, commitNewHomeVolume(key, "old", "new", "sha256:new", false, originUnknown, nil))
 
 		persisted, err := state.ReadState(key)
 		require.NoError(t, err)
@@ -116,7 +117,7 @@ func TestCommitNewHomeVolumeCarriesTheHostCopyAnswerByOrigin(t *testing.T) {
 				seedHomeState(key, state.HomeState{HomeVolume: "old", HostCopySettledVolume: tc.settled}),
 			)
 
-			require.NoError(t, commitNewHomeVolume(key, "old", "new", "sha256:new", false, tc.origin))
+			require.NoError(t, commitNewHomeVolume(key, "old", "new", "sha256:new", false, tc.origin, nil))
 
 			st, err := state.ReadState(key)
 			require.NoError(t, err)
