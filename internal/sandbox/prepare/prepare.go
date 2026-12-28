@@ -707,8 +707,8 @@ func ensureImageStage(
 }
 
 // settleHostCopy, for a run that copies no host config, offers to replace a home
-// volume that may still hold an earlier copy. The replacement removed any VM, so
-// the run plans without the one it read before.
+// volume that may still hold an earlier copy. A replacement or partial VM removal
+// invalidates the live VM facts read before the offer.
 func settleHostCopy(
 	ctx context.Context,
 	dclient docker.Client,
@@ -718,8 +718,11 @@ func settleHostCopy(
 	live *liveProjectVM,
 	ui homeUI,
 ) error {
-	replaced, err := volume.OfferHomeWithoutHostCopy(ctx, dclient, k, imageInfo, ui)
-	if !replaced {
+	offer, err := volume.OfferHomeWithoutHostCopy(ctx, dclient, k, imageInfo, ui)
+	if offer.VMFactsInvalidated || offer.Replaced {
+		*live = liveProjectVM{}
+	}
+	if !offer.Replaced {
 		return err
 	}
 	replacement, err := state.ReadState(k)
@@ -728,7 +731,6 @@ func settleHostCopy(
 	}
 	home.homeVolume = replacement.HomeVolume
 	home.homeState = *replacement
-	*live = liveProjectVM{}
 	return nil
 }
 

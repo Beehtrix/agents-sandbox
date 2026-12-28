@@ -40,9 +40,9 @@ under `--dry-run-vm`):
 - `HomeState.HostCopySettledVolume` names the home volume that is not asked about. It is set when a volume is created
   from the image alone (fresh home, `volume reset`, the image-change reset), carried by a copy of a settled volume
   (`volume migrate` of the recorded volume, the image-change migrate), and set when the user declines. Every other
-  value, including a volume from before this field, a recovered one, a `volume edit` result, and a migration from a
-  named other volume, may hold host credentials. The field names a volume, so any replacement it does not know about
-  reads as unsettled.
+  volume, including one from before this field, a recovered one, a `volume edit` result, and a migration from a named
+  other volume, may hold host credentials. While a question is open, the field holds a unique `asked:<token>` marker
+  instead; it is not a settled volume.
 - A run with the switch on clears it at the start of `ensure-vm`, after any image-change home action and before VM
   startup, then clears it again when VM ensure succeeds and before setup writes config (`volume.ForgetHostCopyAnswer`).
   The first clear fails before VM startup when it cannot be written; the second prevents a concurrent switch-off decline
@@ -56,9 +56,11 @@ under `--dry-run-vm`):
   and type-ahead is discarded before the question.
 - Either answer first takes the project-VM lock without waiting, then is written only if one check holds under the state
   lock: the recorded volume is the one asked about, no VM is active, no learning session is pending, and
-  `HostCopySettledVolume` still holds the open-question mark (`asked:<volume>`) written before the question, which a host
-  copy or another answer overwrites. A yes removes the stopped VMs inside that check, before recording the new volume.
-  Otherwise, and when the project-VM lock is busy or a removal fails, the launcher warns and records nothing.
+  `HostCopySettledVolume` still holds this question's unique open marker (`asked:<token>`) written before the question.
+  A host copy or a later question overwrites the marker, so an earlier answer cannot settle. A yes removes the stopped
+  VMs inside that check, before recording the new volume. If one VM is removed but a later removal fails, the replacement
+  is dropped and the run forgets its assessed VM facts before planning; the old volume remains. Otherwise, and when the
+  project-VM lock is busy or a removal fails before any VM was removed, the launcher warns and records nothing.
 
 ## Retired drop-in copies
 

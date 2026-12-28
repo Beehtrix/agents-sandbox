@@ -2,6 +2,7 @@ package volume
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 
@@ -25,6 +26,14 @@ type HostCopyUI interface {
 // that neither happened in between.
 const openQuestionPrefix = "asked:"
 
+// HomeWithoutHostCopyResult reports whether the offer replaced the home volume
+// and whether any VM facts were invalidated. A removal can happen even when the
+// offer cannot finish.
+type HomeWithoutHostCopyResult struct {
+	Replaced           bool
+	VMFactsInvalidated bool
+}
+
 // errHostCopyAnswerDropped reports why the answer to the host-copy question
 // cannot be written.
 var errHostCopyAnswerDropped = errors.New("the project does not allow it any more")
@@ -32,26 +41,27 @@ var errHostCopyAnswerDropped = errors.New("the project does not allow it any mor
 // OfferHomeWithoutHostCopy is for a run with provision-host-config off. On a
 // home volume that may hold an earlier host copy it offers a new one, as volume
 // reset does, keeping the old one, removes the stopped project VM, and reports
-// whether it replaced the volume. Without an operator (which includes --yes),
-// with a VM that is not safely inactive, and with an unreviewed learning
-// session, it only warns. A declined volume is not asked about again.
+// whether it replaced the volume and invalidated VM facts. Without an operator
+// (which includes --yes), with a VM that is not safely inactive, and with an
+// unreviewed learning session, it only warns. A declined volume is not asked
+// about again.
 func OfferHomeWithoutHostCopy(
 	ctx context.Context,
 	dclient docker.Client,
 	k state.Key,
 	info image.ImageInfo,
 	ui HostCopyUI,
-) (bool, error) {
+) (HomeWithoutHostCopyResult, error) {
 	asked, err := state.ReadState(k)
 	if errors.Is(err, state.ErrStateNotFound) {
-		return false, nil
+		return HomeWithoutHostCopyResult{}, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("read state: %w", err)
+		return HomeWithoutHostCopyResult{}, fmt.Errorf("read state: %w", err)
 	}
 	old := asked.HomeVolume
 	if old == "" || old == asked.HostCopySettledVolume {
-		return false, nil
+		return HomeWithoutHostCopyResult{}, nil
 	}
 	ui.Warnf("provision-host-config is off, but home volume %q may hold a copy of your host's config from "+
 		"before, credentials included. Setup does not wipe the volume: it reconciles the agent's main config and "+
@@ -60,7 +70,7 @@ func OfferHomeWithoutHostCopy(
 	if asked.Learn != nil {
 		ui.Warnf("It has an unreviewed learning session: review it with `agents-sandbox config learn`, "+
 			"then start a new home volume with `%s`.", resetCommand)
-		return false, nil
+		return HomeWithoutHostCopyResult{}, nil
 	}
 	if !ui.IsInteractive() {
 		ui.Warnf(
@@ -68,7 +78,7 @@ func OfferHomeWithoutHostCopy(
 				"(--rm also removes the old one, with its sessions, logins and changes made in the sandbox).",
 			resetCommand,
 		)
-		return false, nil
+		return HomeWithoutHostCopyResult{}, nil
 	}
 	if !projectVMsAreSafelyInactive(ctx, k) {
 		ui.Warnf(
@@ -77,14 +87,14 @@ func OfferHomeWithoutHostCopy(
 				"(--rm also removes the old one, with its sessions, logins and changes made in the sandbox).",
 			resetCommand,
 		)
-		return false, nil
+		return HomeWithoutHostCopyResult{}, nil
 	}
 
 	ui.Infof("A new home volume starts from the image alone, without the copied settings and logins. " +
 		"A stopped project VM is removed, with anything installed in it.")
-	pending := openQuestionPrefix + old
+	pending := openQuestionPrefix + rand.Text()
 	if err = recordHostCopyAnswer(k, pending); err != nil {
-		return false, err
+		return HomeWithoutHostCopyResult{}, err
 	}
 	ui.DiscardTypeAhead()
 	replace, err := ui.Confirm(
@@ -92,7 +102,7 @@ func OfferHomeWithoutHostCopy(
 		false,
 	)
 	if err != nil {
-		return false, fmt.Errorf("confirm the home volume change: %w", err)
+		return HomeWithoutHostCopyResult{}, fmt.Errorf("confirm the home volume change: %w", err)
 	}
 	stillAsAsked := func(cur *state.HomeState) error {
 		if cur.HomeVolume != old || cur.HostCopySettledVolume != pending || cur.Learn != nil {
@@ -100,24 +110,26 @@ func OfferHomeWithoutHostCopy(
 		}
 		return requireNoActiveVM(ctx, k)
 	}
+	var result HomeWithoutHostCopyResult
 	if replace {
-		err = replaceHome(ctx, dclient, k, info, stillAsAsked, ui)
+		result.VMFactsInvalidated, err = replaceHome(ctx, dclient, k, info, stillAsAsked, ui)
 	} else {
 		err = settleHostCopyVolume(k, old, stillAsAsked)
 	}
 	switch {
 	case errors.Is(err, errHostCopyAnswerDropped):
 		ui.Warnf("Your answer could not be completed; no new home volume was recorded: %v. Run again to be asked.", err)
-		return false, nil
+		return result, nil
 	case err != nil:
-		return false, err
+		return result, err
 	case replace:
+		result.Replaced = true
 		ui.Infof("Keeping the old volume %q. `agents-sandbox volume remove %s` or `agents-sandbox volume prune` "+
 			"removes it.", old, old)
 	default:
 		ui.Infof("Keeping home volume %q. `%s` starts a new one later.", old, resetCommand)
 	}
-	return replace, nil
+	return result, nil
 }
 
 func projectVMsAreSafelyInactive(ctx context.Context, k state.Key) bool {
@@ -143,44 +155,58 @@ func replaceHome(
 	info image.ImageInfo,
 	guard func(*state.HomeState) error,
 	ui OpsUI,
-) error {
+) (bool, error) {
 	release, err := state.LockProjectVMForDestroy(k, k.Slug, false, false)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
+		return false, fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
 	}
 	defer release()
 	// The reset refuses an active VM with an error; here it only drops the answer.
 	if err = requireNoActiveVM(ctx, k); err != nil {
-		return err
+		return false, err
 	}
-	return resetHome(ctx, dclient, k, "", info, false, false, func(cur *state.HomeState) error {
-		if err := guard(cur); err != nil {
-			return err
+	var vmFactsInvalidated bool
+	err = resetHome(ctx, dclient, k, "", info, false, false, func(cur *state.HomeState) error {
+		if guardErr := guard(cur); guardErr != nil {
+			return guardErr
 		}
-		return removeProjectVMs(ctx, k)
+		invalidated, removeErr := removeProjectVMs(ctx, k)
+		vmFactsInvalidated = invalidated
+		return removeErr
 	}, ui)
+	return vmFactsInvalidated, err
 }
 
-func removeProjectVMs(ctx context.Context, k state.Key) error {
+// removeProjectVMs reports whether a removal succeeded or a listed VM was
+// already gone, even when a later removal fails.
+func removeProjectVMs(ctx context.Context, k state.Key) (bool, error) {
 	sandboxes, err := projectSandboxes(ctx, msb.Get(), k)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
+		return false, fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
 	}
 	var removed []string
+	var vmFactsInvalidated bool
 	for _, handle := range sandboxes {
 		if err := handle.Remove(ctx); err != nil {
 			if msb.IsNotFound(err) {
+				vmFactsInvalidated = true
 				continue
 			}
 			if len(removed) > 0 {
-				return fmt.Errorf("%w: removed stopped VM(s) %q; remove sandbox %q: %w",
+				return true, fmt.Errorf("%w: removed stopped VM(s) %q; remove sandbox %q: %w",
 					errHostCopyAnswerDropped, removed, handle.Name(), err)
 			}
-			return fmt.Errorf("%w: remove sandbox %q: %w", errHostCopyAnswerDropped, handle.Name(), err)
+			return vmFactsInvalidated, fmt.Errorf(
+				"%w: remove sandbox %q: %w",
+				errHostCopyAnswerDropped,
+				handle.Name(),
+				err,
+			)
 		}
 		removed = append(removed, handle.Name())
+		vmFactsInvalidated = true
 	}
-	return nil
+	return vmFactsInvalidated, nil
 }
 
 func settleHostCopyVolume(k state.Key, volumeName string, guard func(*state.HomeState) error) error {

@@ -141,7 +141,9 @@ type HomeState struct {
 	// HostCopySettledVolume names the home volume a run with
 	// provision-host-config off does not ask about: one created from the image
 	// that no run has copied host config into since, or one the user chose to
-	// keep. Any other HomeVolume may hold host credentials.
+	// keep. While a question is open, it holds a unique `asked:` token; the answer
+	// can settle only while that token remains current. Any other HomeVolume may
+	// hold host credentials.
 	HostCopySettledVolume string `yaml:"host_copy_settled_volume,omitempty"`
 
 	// RecoveredHomeVolume is the home volume a 0.6–0.8 VM-only identity adoption

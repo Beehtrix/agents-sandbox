@@ -161,6 +161,43 @@ func TestSettleHostCopyKeepsTheHomeItDidNotReplace(t *testing.T) {
 	assert.Equal(t, "planned-vol", home.homeVolume)
 }
 
+func TestSettleHostCopyForgetsLiveVMFactsAfterPartialRemoval(t *testing.T) {
+	configpathstest.WithMockConfigPaths(t)
+	installPrepareSandboxDockerMock(t)
+	mock := installPrepareSandboxMSBMock(t)
+	key := state.Key{Slug: git.MustCheckoutSlug(), Agent: "opencode2"}
+	first := &msbtest.MockSandboxHandle{
+		Name_:   vm.ProjectVMName(key),
+		Status_: msb.SandboxStatusStopped,
+	}
+	second := &msbtest.MockSandboxHandle{
+		Name_:     vm.ProjectVMName(key),
+		Status_:   msb.SandboxStatusStopped,
+		RemoveErr: errors.New("busy"),
+	}
+	mock.Sandboxes = []msb.SandboxHandle{first, second}
+	seedMatchingHomeState(t, key)
+
+	ui := termiotest.NewTestMock(t)
+	ui.HasTerminalResult, ui.IsInteractiveResult, ui.ConfirmResult = true, true, true
+	home := &preparedHome{homeVolume: "home-vol"}
+	live := liveProjectVM{handle: first, config: &msb.SandboxConfig{Image: "old-image"}}
+
+	err := settleHostCopy(context.Background(), docker.Get(), key, image.ImageInfo{Digest: "sha256:abc123"},
+		home, &live, &ui)
+
+	require.NoError(t, err)
+	assert.True(t, first.DidRemove())
+	assert.False(t, second.DidRemove())
+	assert.Equal(
+		t,
+		liveProjectVM{},
+		live,
+		"planning must not use facts for a VM removed before the later removal failed",
+	)
+	assert.Equal(t, "home-vol", home.homeVolume, "a partial removal must not commit a replacement home")
+}
+
 func TestPrepareSandboxReplacesTheStoppedVMOfAConfirmedSwitchOff(t *testing.T) {
 	configpathstest.WithMockConfigPaths(t)
 	installPrepareSandboxDockerMock(t)
@@ -210,11 +247,11 @@ func TestOptInRunRearmsHostCopyAfterAConcurrentDecline(t *testing.T) {
 	offUI := termiotest.NewTestMock(t)
 	offUI.IsInteractiveResult = true
 	mock.EnsureInstalledFn = func(ctx context.Context) error {
-		replaced, err := volume.OfferHomeWithoutHostCopy(
+		offer, err := volume.OfferHomeWithoutHostCopy(
 			ctx, docker.Get(), key, image.ImageInfo{Digest: "sha256:abc123"}, &offUI,
 		)
 		require.NoError(t, err)
-		require.False(t, replaced)
+		require.False(t, offer.Replaced)
 		return nil
 	}
 	provision := true
