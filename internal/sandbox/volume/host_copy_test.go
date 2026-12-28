@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -321,6 +322,32 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 		assert.Equal(t, hostCopyOldVolume, got.HomeVolume)
 		assert.NotEqual(t, hostCopyOldVolume, got.HostCopySettledVolume)
 	})
+}
+
+func TestDroppedHostCopyAnswersKeepTheirCause(t *testing.T) {
+	mock, _ := setupVolumeOpsFixtures(t)
+	down := errors.New("runtime down")
+	mock.ListSandboxesErr = down
+
+	for _, err := range []error{
+		requireNoActiveVM(context.Background(), hostCopyKey),
+		removeProjectVMs(context.Background(), hostCopyKey),
+	} {
+		require.ErrorIs(t, err, errHostCopyAnswerDropped)
+		require.ErrorIs(t, err, down)
+	}
+
+	busy := errors.New("busy")
+	stuck := hostCopyVM(msb.SandboxStatusStopped)
+	stuck.RemoveErr = busy
+	mock.ListSandboxesErr, mock.Sandboxes = nil, []msb.SandboxHandle{stuck}
+	require.ErrorIs(t, removeProjectVMs(context.Background(), hostCopyKey), busy)
+
+	require.NoError(t, os.MkdirAll(filepath.Dir(state.ProjectVMLockDir(hostCopyKey)), 0o755))
+	require.NoError(t, os.WriteFile(state.ProjectVMLockDir(hostCopyKey), nil, 0o600))
+	err := replaceHome(context.Background(), docker.Get(), hostCopyKey, image.ImageInfo{}, nil, nil)
+	require.ErrorIs(t, err, errHostCopyAnswerDropped)
+	require.ErrorIs(t, err, syscall.ENOTDIR)
 }
 
 func changeHomeState(t *testing.T, change func(*state.HomeState)) {

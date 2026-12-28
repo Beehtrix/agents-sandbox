@@ -114,10 +114,13 @@ func TestSettleHostCopyHandsOverTheNewHomeState(t *testing.T) {
 	ui.HasTerminalResult, ui.IsInteractiveResult, ui.ConfirmResult = true, true, true
 	home := &preparedHome{homeVolume: "home-vol"}
 
+	live := liveProjectVM{handle: &msbtest.MockSandboxHandle{}}
+
 	err := settleHostCopy(context.Background(), docker.Get(), key, image.ImageInfo{Digest: "sha256:abc123"},
-		home, &liveProjectVM{}, &ui)
+		home, &live, &ui)
 
 	require.NoError(t, err)
+	assert.Equal(t, liveProjectVM{}, live, "the run still plans with the removed VM")
 	assert.NotEqual(t, "home-vol", home.homeVolume)
 	assert.Equal(t, home.homeVolume, home.homeState.HomeVolume)
 }
