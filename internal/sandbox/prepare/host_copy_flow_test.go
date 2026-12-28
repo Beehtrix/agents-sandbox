@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	msbSdk "github.com/superradcompany/microsandbox/sdk/go"
 
 	"github.com/inoio/agents-sandbox/internal/configpaths/configpathstest"
 	"github.com/inoio/agents-sandbox/internal/git"
@@ -79,7 +80,7 @@ func TestSettleHostCopyReportsAnUnreadableStateAfterTheReplacement(t *testing.T)
 	ui.HasTerminalResult, ui.IsInteractiveResult, ui.ConfirmResult = true, true, true
 
 	err := settleHostCopy(context.Background(), docker.Get(), key, image.ImageInfo{Digest: "sha256:abc123"},
-		&preparedHome{}, corruptingUI{Mock: &ui, t: t, key: key})
+		&preparedHome{}, &liveProjectVM{}, corruptingUI{Mock: &ui, t: t, key: key})
 
 	require.ErrorContains(t, err, "read the new home volume")
 	require.ErrorIs(t, err, state.ErrStateUnparsable)
@@ -114,7 +115,7 @@ func TestSettleHostCopyHandsOverTheNewHomeState(t *testing.T) {
 	home := &preparedHome{homeVolume: "home-vol"}
 
 	err := settleHostCopy(context.Background(), docker.Get(), key, image.ImageInfo{Digest: "sha256:abc123"},
-		home, &ui)
+		home, &liveProjectVM{}, &ui)
 
 	require.NoError(t, err)
 	assert.NotEqual(t, "home-vol", home.homeVolume)
@@ -149,16 +150,13 @@ func TestSettleHostCopyKeepsTheHomeItDidNotReplace(t *testing.T) {
 	ui.HasTerminalResult, ui.IsInteractiveResult = true, true
 	home := &preparedHome{homeVolume: "planned-vol"}
 
-	err := settleHostCopy(context.Background(), nil, key, image.ImageInfo{}, home, &ui)
+	err := settleHostCopy(context.Background(), nil, key, image.ImageInfo{}, home, &liveProjectVM{}, &ui)
 
 	require.NoError(t, err)
 	assert.Equal(t, "planned-vol", home.homeVolume)
 }
 
-// prepareOverStoppedVM prepares a project whose stopped VM still exists, with
-// every question confirmed.
-func prepareOverStoppedVM(t *testing.T, opts options.RunOptions) (state.Key, *Session, *termiotest.Mock) {
-	t.Helper()
+func TestPrepareSandboxReplacesTheStoppedVMOfAConfirmedSwitchOff(t *testing.T) {
 	configpathstest.WithMockConfigPaths(t)
 	installPrepareSandboxDockerMock(t)
 	key := state.Key{Slug: git.MustCheckoutSlug(), Agent: "opencode2"}
@@ -166,28 +164,32 @@ func prepareOverStoppedVM(t *testing.T, opts options.RunOptions) (state.Key, *Se
 	mock.CreatedSandbox = connectSb
 	handle, err := mock.GetSandbox(context.Background(), vm.ProjectVMName(key))
 	require.NoError(t, err)
-	mock.Sandboxes = []msb.SandboxHandle{handle}
+	stopped, ok := handle.(*msbtest.MockSandboxHandle)
+	require.True(t, ok)
+	mock.Sandboxes = []msb.SandboxHandle{stopped}
+	mock.GetSandboxFn = func(context.Context, string) (msb.SandboxHandle, error) {
+		if stopped.DidRemove() {
+			return nil, &msbSdk.Error{Kind: msbSdk.ErrSandboxNotFound, Message: "removed"}
+		}
+		return stopped, nil
+	}
 	msbtest.WithMsbMock(t, mock)
 	require.NoError(t, seedHomeState(key, state.HomeState{
 		HomeVolume: "home-vol", ImageDigest: "sha256:abc123",
 		AgentVersion: "1.0.0", AgentSource: state.AgentSourceTool,
 	}))
+	provision := false
 	ui := termiotest.NewTestMock(t)
 	ui.HasTerminalResult, ui.IsInteractiveResult, ui.ConfirmResult = true, true, true
-	opts.Agent = "opencode2"
-	sess, err := PrepareSandbox(context.Background(), sandboxRunOptions(t, opts), false, &ui)
+
+	sess, err := PrepareSandbox(context.Background(),
+		sandboxRunOptions(t, options.RunOptions{Agent: "opencode2", ProvisionHostConfig: &provision}), false, &ui)
+
 	require.NoError(t, err)
-	t.Cleanup(sess.Cleanup)
-	return key, sess, &ui
-}
-
-func TestPrepareSandboxKeepsTheHomeOfAProjectWithAVM(t *testing.T) {
-	provision := false
-
-	_, sess, ui := prepareOverStoppedVM(t, options.RunOptions{ProvisionHostConfig: &provision})
-
-	assert.Equal(t, "home-vol", sess.HomeVolume)
-	assert.NotContains(t, ui.ConfirmCalls, "Start with a new home volume?")
+	defer sess.Cleanup()
+	assert.True(t, stopped.DidRemove())
+	assert.False(t, stopped.DidDestroy(), "the run still planned with the removed VM")
+	assert.NotEqual(t, "home-vol", sess.HomeVolume)
 }
 
 func TestMarkHostCopy(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	msbSdk "github.com/superradcompany/microsandbox/sdk/go"
 
 	"github.com/inoio/agents-sandbox/internal/sandbox/docker"
 	"github.com/inoio/agents-sandbox/internal/sandbox/image"
@@ -186,8 +187,8 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 		assert.Equal(t, seededHome(), homeState(t))
 	})
 
-	t.Run("with a project VM in any state it only warns", func(t *testing.T) {
-		for _, status := range []msb.SandboxStatus{msb.SandboxStatusRunning, msb.SandboxStatusStopped} {
+	t.Run("with a VM that is not safely inactive it only warns", func(t *testing.T) {
+		for _, status := range []msb.SandboxStatus{msb.SandboxStatusRunning, "unknown"} {
 			run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
 				run.mock.Sandboxes = []msb.SandboxHandle{hostCopyVM(status)}
 			})
@@ -199,6 +200,76 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 			assert.Equal(t, seededHome(), homeState(t))
 		}
 	})
+
+	t.Run("confirming removes the stopped VM", func(t *testing.T) {
+		stopped := hostCopyVM(msb.SandboxStatusStopped)
+
+		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+			run.mock.Sandboxes = []msb.SandboxHandle{stopped}
+			answers(false)(run)
+		})
+		require.NoError(t, run.err)
+		assert.False(t, stopped.DidRemove(), "a declined question removed the VM")
+
+		run = offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+			run.mock.Sandboxes = []msb.SandboxHandle{stopped}
+			answers(true)(run)
+		})
+		require.NoError(t, run.err)
+		assert.True(t, run.replaced)
+		assert.True(t, stopped.DidRemove())
+	})
+
+	t.Run("a VM that is already gone does not stop the replacement", func(t *testing.T) {
+		gone := hostCopyVM(msb.SandboxStatusStopped)
+		gone.RemoveErr = &msbSdk.Error{Kind: msbSdk.ErrSandboxNotFound}
+
+		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+			run.mock.Sandboxes = []msb.SandboxHandle{gone}
+			answers(true)(run)
+		})
+
+		require.NoError(t, run.err)
+		assert.True(t, run.replaced)
+	})
+
+	for name, broken := range map[string]func(*testing.T, *hostCopyRun){
+		"a VM that cannot be removed": func(_ *testing.T, run *hostCopyRun) {
+			stuck := hostCopyVM(msb.SandboxStatusStopped)
+			stuck.RemoveErr = errors.New("busy")
+			run.mock.Sandboxes = []msb.SandboxHandle{stuck}
+		},
+		"a VM another launch holds": func(t *testing.T, _ *hostCopyRun) {
+			release, err := state.AcquireProjectVMLock(hostCopyKey)
+			require.NoError(t, err)
+			t.Cleanup(release)
+		},
+		"sandboxes that cannot be listed at the commit": func(_ *testing.T, run *hostCopyRun) {
+			lists := 0
+			run.mock.ListSandboxesFn = func(context.Context, map[string]string) ([]msb.SandboxHandle, error) {
+				lists++
+				// The three checks for an active VM list first.
+				if lists == 4 {
+					return nil, errors.New("runtime down")
+				}
+				return nil, nil
+			}
+		},
+	} {
+		t.Run(name+" leaves the home volume", func(t *testing.T) {
+			run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+				run.ui.ConfirmFn = func(string) bool {
+					broken(t, run)
+					return true
+				}
+			})
+
+			require.NoError(t, run.err)
+			assert.False(t, run.replaced)
+			assert.Equal(t, hostCopyOldVolume, homeState(t).HomeVolume)
+			assert.Contains(t, strings.Join(run.ui.WarnCalls, "\n"), "was not applied")
+		})
+	}
 
 	t.Run("sandboxes that cannot be listed mean no question", func(t *testing.T) {
 		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
@@ -260,7 +331,7 @@ func changeHomeState(t *testing.T, change func(*state.HomeState)) {
 	}))
 }
 
-func hostCopyVM(status msb.SandboxStatus) msb.SandboxHandle {
+func hostCopyVM(status msb.SandboxStatus) *msbtest.MockSandboxHandle {
 	return &msbtest.MockSandboxHandle{Name_: "agents-sandbox-vm-testproj-aBc1234D", Status_: status}
 }
 
@@ -277,8 +348,8 @@ func TestOfferHomeWithoutHostCopyDropsAnAnswerThatWentStale(t *testing.T) {
 				cur.Learn = &state.LearnSession{HomeVolume: hostCopyOldVolume}
 			})
 		},
-		"a VM was created": func(_ *testing.T, run *hostCopyRun) {
-			run.mock.Sandboxes = []msb.SandboxHandle{hostCopyVM(msb.SandboxStatusStopped)}
+		"a VM started": func(_ *testing.T, run *hostCopyRun) {
+			run.mock.Sandboxes = []msb.SandboxHandle{hostCopyVM(msb.SandboxStatusRunning)}
 		},
 	}
 	for name, change := range meanwhile {

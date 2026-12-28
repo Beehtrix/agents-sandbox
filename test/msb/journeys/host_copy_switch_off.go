@@ -1,17 +1,12 @@
 package journeys
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
-	"github.com/inoio/agents-sandbox/internal/git"
-	"github.com/inoio/agents-sandbox/internal/sandbox/state"
-	"github.com/inoio/agents-sandbox/internal/sandbox/vm"
 	"github.com/inoio/agents-sandbox/test/msb/driver"
 )
 
@@ -27,8 +22,8 @@ const (
 const newHomeVolumeQuestion = "Start with a new home volume?"
 
 // hostCopySwitchOffJourney switches the host copy off for a volume that had it:
-// with the project VM removed, the launcher asks, and the run continues on a new
-// volume with the old one kept. It runs on opencode2 as the suite's harness
+// with the project VM stopped, the launcher asks, and the run continues on a new
+// volume in a new VM with the old volume kept. It runs on opencode2 as the suite's harness
 // driver; the question is harness-independent. It needs its own project, since
 // it replaces the home volume.
 var hostCopySwitchOffJourney = Journey{
@@ -44,7 +39,6 @@ var hostCopySwitchOffJourney = Journey{
 		And(StepConfigureLauncher()),
 		When(stepWorkOnCopiedHome()),
 		And(StepStopVM()),
-		And(stepRemoveVM()),
 		And(stepSwitchHostCopyOff()),
 		Then(stepReplaceHomeVolume()),
 	},
@@ -65,27 +59,6 @@ func stepWorkOnCopiedHome() Step {
 		}
 		if code != 0 {
 			return fmt.Errorf("the sandbox does not hold the copy (exit %d):\n%s", code, ses.OutputTail())
-		}
-		return nil
-	}}
-}
-
-// stepRemoveVM removes the stopped project VM: while one exists the launcher
-// only warns.
-func stepRemoveVM() Step {
-	return Step{Name: "the user removes the project VM", Run: func(c *Context) error {
-		identity, err := git.ResolveIdentity(c.ProjectDir())
-		if err != nil {
-			return fmt.Errorf("resolve the project identity: %w", err)
-		}
-		name := vm.ProjectVMName(state.Key{Slug: identity.CheckoutSlug, Agent: c.Agent})
-		ctx, cancel := context.WithTimeout(context.Background(), scaled(vmStopTimeout))
-		defer cancel()
-		remove := exec.CommandContext(ctx, c.Binary, "sandbox", "remove", "--yes", name)
-		//testenv:allow the journey launcher runs under the host environment it isolates from
-		remove.Env = driver.IsolatedEnv(c.Root, c.Home, os.Environ())
-		if out, err := remove.CombinedOutput(); err != nil {
-			return fmt.Errorf("agents-sandbox sandbox remove %s: %w\n%s", name, err, out)
 		}
 		return nil
 	}}

@@ -25,16 +25,16 @@ type HostCopyUI interface {
 // that neither happened in between.
 const openQuestionPrefix = "asked:"
 
-// errHostCopyAnswerStale reports that the project changed between the host-copy
-// question and the write of its answer.
-var errHostCopyAnswerStale = errors.New("the project changed while the question was open")
+// errHostCopyAnswerDropped reports why the answer to the host-copy question
+// cannot be written.
+var errHostCopyAnswerDropped = errors.New("the project does not allow it any more")
 
 // OfferHomeWithoutHostCopy is for a run with provision-host-config off. On a
 // home volume that may hold an earlier host copy it offers a new one, as volume
-// reset does, keeping the old one, and reports whether it replaced the volume.
-// Without an operator (which includes --yes), with a project VM, and with an
-// unreviewed learning session, it only warns. A declined volume is not asked
-// about again.
+// reset does, keeping the old one, removes the stopped project VM, and reports
+// whether it replaced the volume. Without an operator (which includes --yes),
+// with a VM that is not safely inactive, and with an unreviewed learning
+// session, it only warns. A declined volume is not asked about again.
 func OfferHomeWithoutHostCopy(
 	ctx context.Context,
 	dclient docker.Client,
@@ -62,12 +62,13 @@ func OfferHomeWithoutHostCopy(
 		return false, nil
 	}
 	if !canReplaceHome(ctx, k, ui) {
-		ui.Warnf("To start with a new home volume, stop the VM and run `%s` (--rm also removes the old one, "+
-			"with its sessions, logins and changes made in the sandbox).", resetCommand)
+		ui.Warnf("To start with a new home volume, stop the VM and run again to be asked, or run `%s` "+
+			"(--rm also removes the old one, with its sessions, logins and changes made in the sandbox).", resetCommand)
 		return false, nil
 	}
 
-	ui.Infof("A new home volume starts from the image alone, without the copied settings and logins.")
+	ui.Infof("A new home volume starts from the image alone, without the copied settings and logins. " +
+		"A stopped project VM is removed, with anything installed in it.")
 	pending := openQuestionPrefix + old
 	if err = recordHostCopyAnswer(k, pending); err != nil {
 		return false, err
@@ -79,18 +80,18 @@ func OfferHomeWithoutHostCopy(
 	}
 	stillAsAsked := func(cur *state.HomeState) error {
 		if cur.HomeVolume != old || cur.HostCopySettledVolume != pending || cur.Learn != nil {
-			return errHostCopyAnswerStale
+			return errHostCopyAnswerDropped
 		}
-		return requireNoProjectVM(ctx, k)
+		return requireNoActiveVM(ctx, k)
 	}
 	if replace {
-		err = resetHome(ctx, dclient, k, "", info, false, false, stillAsAsked, ui)
+		err = replaceHome(ctx, dclient, k, info, stillAsAsked, ui)
 	} else {
 		err = settleHostCopyVolume(k, old, stillAsAsked)
 	}
 	switch {
-	case errors.Is(err, errHostCopyAnswerStale):
-		ui.Warnf("Your answer was not applied: %v. Nothing was changed; run again to be asked.", err)
+	case errors.Is(err, errHostCopyAnswerDropped):
+		ui.Warnf("Your answer was not applied and nothing was changed: %v. Run again to be asked.", err)
 		return false, nil
 	case err != nil:
 		return false, err
@@ -103,21 +104,58 @@ func OfferHomeWithoutHostCopy(
 	return replace, nil
 }
 
-// canReplaceHome reports whether an operator can be asked and the project has no
-// VM.
+// canReplaceHome reports whether an operator can be asked and no VM may be
+// using the home volume.
 func canReplaceHome(ctx context.Context, k state.Key, ui HostCopyUI) bool {
-	return ui.IsInteractive() && requireNoProjectVM(ctx, k) == nil
+	return ui.IsInteractive() && requireNoActiveVM(ctx, k) == nil
 }
 
-// requireNoProjectVM reports a stale answer when the project has a VM in any
-// state, which mounts the home volume it was created with.
-func requireNoProjectVM(ctx context.Context, k state.Key) error {
-	sandboxes, err := projectSandboxes(ctx, msb.Get(), k)
+// requireNoActiveVM drops the answer while a VM of the project is not safely
+// inactive or cannot be listed.
+func requireNoActiveVM(ctx context.Context, k state.Key) error {
+	if err := checkForActiveVMs(ctx, msb.Get(), k); err != nil {
+		return fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
+	}
+	return nil
+}
+
+// replaceHome resets the home volume under the project-VM lock, so no launch
+// starts a VM meanwhile. The commit removes the stopped VMs, which mount the old
+// volume, once guard holds.
+func replaceHome(
+	ctx context.Context,
+	dclient docker.Client,
+	k state.Key,
+	info image.ImageInfo,
+	guard func(*state.HomeState) error,
+	ui OpsUI,
+) error {
+	release, err := state.LockProjectVMForDestroy(k, k.Slug, false, false)
 	if err != nil {
+		return fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
+	}
+	defer release()
+	// The reset refuses an active VM with an error; here it only drops the answer.
+	if err = requireNoActiveVM(ctx, k); err != nil {
 		return err
 	}
-	if len(sandboxes) > 0 {
-		return fmt.Errorf("%w: it has a VM now", errHostCopyAnswerStale)
+	return resetHome(ctx, dclient, k, "", info, false, false, func(cur *state.HomeState) error {
+		if err := guard(cur); err != nil {
+			return err
+		}
+		return removeProjectVMs(ctx, k)
+	}, ui)
+}
+
+func removeProjectVMs(ctx context.Context, k state.Key) error {
+	sandboxes, err := projectSandboxes(ctx, msb.Get(), k)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errHostCopyAnswerDropped, err)
+	}
+	for _, handle := range sandboxes {
+		if err := handle.Remove(ctx); err != nil && !msb.IsNotFound(err) {
+			return fmt.Errorf("%w: remove sandbox %q: %w", errHostCopyAnswerDropped, handle.Name(), err)
+		}
 	}
 	return nil
 }

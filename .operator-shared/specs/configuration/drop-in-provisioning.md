@@ -45,18 +45,17 @@ under `--dry-run-vm`):
   reads as unsettled.
 - A run with the switch on clears it at the start of `ensure-vm`, after any image-change home action and before
   provisioning writes (`volume.ForgetHostCopyAnswer`), and fails when it cannot.
-- The question is asked only while the project has no VM in any state: an existing VM keeps the volume it was created
-  with, and a kept VM must never run on a replaced one. Otherwise, without an operator (`IsInteractive`, so `--yes`
-  does not answer), and while the state holds a learning session, which a reset would discard, the launcher only warns
-  and records nothing.
-- A yes replaces the volume as `volume reset` does and keeps the old one; removing it is left to `volume remove` and
-  `volume prune`. The default is no, and type-ahead is discarded before the question.
+- The question is asked only while no VM of the project is active; a stopped VM has no clients. A running VM, one whose
+  status cannot be read, a missing operator (`IsInteractive`, so `--yes` does not answer), and a learning session in the
+  state, which a reset would discard, leave a warning, and nothing is recorded.
+- A yes replaces the volume as `volume reset` does, under the project-VM lock, removes the project's stopped VMs, which
+  mount the old volume, and keeps that volume; removing it is left to `volume remove` and `volume prune`. The run plans
+  as for a project without a VM. The default is no, and type-ahead is discarded before the question.
 - Either answer is written only if one check holds under the state lock: the recorded volume is the one asked about,
-  no VM exists, no learning session is pending, and `HostCopySettledVolume` still holds the open-question mark
-  (`asked:<volume>`) written before the question, which a host copy or another answer overwrites. Otherwise the
-  launcher warns and changes nothing.
-- Two launches of one project running in parallel are not serialized: one can create a VM on the old volume after the
-  other's check passed.
+  no VM is active, no learning session is pending, and `HostCopySettledVolume` still holds the open-question mark
+  (`asked:<volume>`) written before the question, which a host copy or another answer overwrites. A yes removes the
+  stopped VMs inside that check, before recording the new volume. Otherwise, and when a removal fails or another launch
+  holds the project-VM lock, the launcher warns and records nothing.
 
 ## Retired drop-in copies
 

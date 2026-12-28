@@ -269,7 +269,7 @@ func PrepareSandbox(
 		}},
 		{ID: lifecycle.EnsureImage, Run: func() error {
 			return ensureImageStage(
-				ctx, client, dclient, session, &decision, assessment, &home, skipVM, opts, ui,
+				ctx, client, dclient, session, &decision, &assessment, &home, skipVM, opts, ui,
 			)
 		}},
 		{ID: lifecycle.PlanReconfig, Run: func() error {
@@ -678,13 +678,13 @@ func ensureImageStage(
 	dclient docker.Client,
 	session sessionIdentity,
 	decision *imageDecision,
-	assessment reconfigAssessment,
+	assessment *reconfigAssessment,
 	home *preparedHome,
 	skipVM bool,
 	opts options.RunOptions,
 	ui homeUI,
 ) error {
-	if err := materializeImageDecision(ctx, dclient, session, decision, assessment, home, skipVM, ui); err != nil {
+	if err := materializeImageDecision(ctx, dclient, session, decision, *assessment, home, skipVM, ui); err != nil {
 		return err
 	}
 	if err := commitPendingFreshHome(ctx, client, session.key, decision.RunInfo, home, ui); err != nil {
@@ -697,17 +697,19 @@ func ensureImageStage(
 	if opts.ProvisionsHostConfig() {
 		return nil
 	}
-	return settleHostCopy(ctx, dclient, session.key, decision.RunInfo, home, ui)
+	return settleHostCopy(ctx, dclient, session.key, decision.RunInfo, home, &assessment.live, ui)
 }
 
 // settleHostCopy, for a run that copies no host config, offers to replace a home
-// volume that may still hold an earlier copy.
+// volume that may still hold an earlier copy. The replacement removed any VM, so
+// the run plans without the one it read before.
 func settleHostCopy(
 	ctx context.Context,
 	dclient docker.Client,
 	k state.Key,
 	imageInfo image.ImageInfo,
 	home *preparedHome,
+	live *liveProjectVM,
 	ui homeUI,
 ) error {
 	replaced, err := volume.OfferHomeWithoutHostCopy(ctx, dclient, k, imageInfo, ui)
@@ -720,6 +722,7 @@ func settleHostCopy(
 	}
 	home.homeVolume = replacement.HomeVolume
 	home.homeState = *replacement
+	*live = liveProjectVM{}
 	return nil
 }
 
