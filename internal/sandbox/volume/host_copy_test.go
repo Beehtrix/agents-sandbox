@@ -210,6 +210,18 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 		assert.Equal(t, seededHome(), homeState(t))
 	})
 
+	t.Run("a question that cannot be marked open is not asked", func(t *testing.T) {
+		run := offerHostCopy(t, seededHome(), func(run *hostCopyRun) {
+			run.mock.ListSandboxesFn = func(context.Context, map[string]string) ([]msb.SandboxHandle, error) {
+				corruptHostCopyState(t)
+				return nil, nil
+			}
+		})
+
+		require.ErrorIs(t, run.err, state.ErrStateUnparsable)
+		assert.Empty(t, run.ui.ConfirmCalls)
+	})
+
 	t.Run("an unreviewed learning session is not discarded", func(t *testing.T) {
 		seed := seededHome()
 		seed.Learn = &state.LearnSession{HomeVolume: hostCopyOldVolume}
