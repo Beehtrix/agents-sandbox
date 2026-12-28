@@ -125,6 +125,7 @@ func requireNoProjectVM(ctx context.Context, k state.Key) error {
 func settleHostCopyVolume(k state.Key, volumeName string, guard func(*state.HomeState) error) error {
 	if err := state.WithHomeState(k, func(cur *state.HomeState, _ bool) (bool, error) {
 		if err := guard(cur); err != nil {
+			// gomutants:disable-next-line RETURN_TRUE reason="WithHomeState writes nothing when fn returns an error"
 			return false, err
 		}
 		cur.HostCopySettledVolume = volumeName

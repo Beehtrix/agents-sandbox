@@ -219,6 +219,7 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 		})
 
 		require.ErrorIs(t, run.err, state.ErrStateUnparsable)
+		assert.False(t, run.replaced)
 		assert.Empty(t, run.ui.ConfirmCalls)
 	})
 
@@ -251,6 +252,14 @@ func TestOfferHomeWithoutHostCopy(t *testing.T) {
 	})
 }
 
+func changeHomeState(t *testing.T, change func(*state.HomeState)) {
+	t.Helper()
+	require.NoError(t, state.WithHomeState(hostCopyKey, func(cur *state.HomeState, _ bool) (bool, error) {
+		change(cur)
+		return true, nil
+	}))
+}
+
 func hostCopyVM(status msb.SandboxStatus) msb.SandboxHandle {
 	return &msbtest.MockSandboxHandle{Name_: "agents-sandbox-vm-testproj-aBc1234D", Status_: status}
 }
@@ -258,17 +267,15 @@ func hostCopyVM(status msb.SandboxStatus) msb.SandboxHandle {
 func TestOfferHomeWithoutHostCopyDropsAnAnswerThatWentStale(t *testing.T) {
 	meanwhile := map[string]func(*testing.T, *hostCopyRun){
 		"the home volume changed": func(t *testing.T, _ *hostCopyRun) {
-			other := seededHome()
-			other.HomeVolume = "volume-of-another-terminal"
-			require.NoError(t, seedHomeState(hostCopyKey, other))
+			changeHomeState(t, func(cur *state.HomeState) { cur.HomeVolume = "volume-of-another-terminal" })
 		},
 		"a host copy ran": func(t *testing.T, _ *hostCopyRun) {
 			require.NoError(t, ForgetHostCopyAnswer(hostCopyKey))
 		},
 		"a learning session started": func(t *testing.T, _ *hostCopyRun) {
-			learning := seededHome()
-			learning.Learn = &state.LearnSession{HomeVolume: hostCopyOldVolume}
-			require.NoError(t, seedHomeState(hostCopyKey, learning))
+			changeHomeState(t, func(cur *state.HomeState) {
+				cur.Learn = &state.LearnSession{HomeVolume: hostCopyOldVolume}
+			})
 		},
 		"a VM was created": func(_ *testing.T, run *hostCopyRun) {
 			run.mock.Sandboxes = []msb.SandboxHandle{hostCopyVM(msb.SandboxStatusStopped)}

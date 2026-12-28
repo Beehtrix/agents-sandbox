@@ -43,6 +43,7 @@ func commitNewHomeVolume(
 	return state.WithHomeState(k, func(cur *state.HomeState, _ bool) (bool, error) {
 		if guard != nil {
 			if err := guard(cur); err != nil {
+				// gomutants:disable-next-line RETURN_TRUE reason="WithHomeState writes nothing when fn returns an error"
 				return false, err
 			}
 		}
