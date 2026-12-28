@@ -20,7 +20,7 @@ For claude-code, codex and opencode2, with `provision-host-config` off and the s
    chose, a new provider with its key. Programs, codex's and claude-code's MCP servers, and a changed endpoint are named
    and added by hand. Save PRs 1 to 9 and 11, with a journey per harness.
 3. **Safe.** No journey finds a host credential in the VM with a new home volume. Switching the host copy off offers one
-   for an existing volume; a user who keeps the old one has been told what it may hold. I5. Host cleanup through bind
+   for an existing volume, or names the commands while the project has a VM; a user who keeps the old one has been told what it may hold. I5. Host cleanup through bind
    mounts is #1538.
 4. **Current.** Policies are re-reviewed against the current releases (#1453), the docs match (#1456), and one release has
    shipped the strict transfer as opt-in, with the findings from it fixed.
